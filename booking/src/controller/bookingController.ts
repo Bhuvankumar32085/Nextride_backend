@@ -70,19 +70,44 @@ const triggerSafetyEmailForBooking = async (
   await booking.save();
 
   const trackUrl = buildLiveTrackUrl(booking.liveShareToken);
+  const safetyPayload = {
+    familyEmail: resolvedEmail,
+    passengerName: passenger?.name || "NextRide Passenger",
+    driverName: driver?.name || "NextRide Partner",
+    driverMobileNumber: booking.driverMobileNumber,
+    pickupAddress: booking.pickupAddress,
+    dropAddress: booking.dropAddress,
+    trackUrl,
+    bookingId: booking._id.toString(),
+  };
+
+  // Prefer HTTP call so sleeping Render free-tier notification service wakes up immediately
+  const notificationBaseUrl = (
+    process.env.NOTIFICATION_SERVICE_URL || "http://localhost:5001"
+  ).replace(/\/$/, "");
+
+  try {
+    await axios.post(
+      `${notificationBaseUrl}/api/v1/notification/internal/send-safety-email`,
+      safetyPayload,
+      {
+        headers: {
+          communication_secret: process.env.COMMUNICATION_SECRET || "",
+        },
+        timeout: 55000,
+      },
+    );
+    return { familyEmail: resolvedEmail, trackUrl };
+  } catch (httpErr) {
+    console.warn(
+      "Direct HTTP safety email failed, falling back to RabbitMQ:",
+      httpErr instanceof Error ? httpErr.message : httpErr,
+    );
+  }
 
   await publishEvent("notification.safety", {
     event: "SEND_RIDE_SAFETY_EMAIL",
-    payload: {
-      familyEmail: resolvedEmail,
-      passengerName: passenger?.name || "NextRide Passenger",
-      driverName: driver?.name || "NextRide Partner",
-      driverMobileNumber: booking.driverMobileNumber,
-      pickupAddress: booking.pickupAddress,
-      dropAddress: booking.dropAddress,
-      trackUrl,
-      bookingId: booking._id.toString(),
-    },
+    payload: safetyPayload,
   });
 
   return { familyEmail: resolvedEmail, trackUrl };

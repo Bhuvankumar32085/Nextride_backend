@@ -2,7 +2,7 @@ import axios from "axios";
 import { AuthenticatedRequest } from "../middlewares/isAuth.js";
 import tryCatch from "../middlewares/tryCatch.js";
 import Otp from "../model/notificatio.model.js";
-import { sendOtpOnEmail } from "../config/nodemailer/email.js";
+import { sendOtpOnEmail, sendRideSafetyEmail } from "../config/nodemailer/email.js";
 
 export const createOtp = tryCatch(async (req: AuthenticatedRequest, res) => {
   const { otp } = req.body;
@@ -101,3 +101,42 @@ export const sendMsgOnEmail = tryCatch(
     }
   },
 );
+
+export const sendSafetyEmailInternal = tryCatch(async (req, res) => {
+  const expectedSecret = process.env.COMMUNICATION_SECRET;
+  const providedSecret =
+    req.headers["x-service-secret"] || req.headers["communication_secret"];
+
+  if (expectedSecret && providedSecret !== expectedSecret) {
+    return res.status(401).json({ message: "Unauthorized service communication" });
+  }
+
+  const {
+    familyEmail,
+    passengerName,
+    driverName,
+    driverMobileNumber,
+    pickupAddress,
+    dropAddress,
+    trackUrl,
+  } = req.body;
+
+  if (!familyEmail || !trackUrl) {
+    return res
+      .status(400)
+      .json({ message: "familyEmail and trackUrl are required" });
+  }
+
+  await sendRideSafetyEmail(familyEmail, {
+    passengerName,
+    driverName,
+    driverMobileNumber,
+    pickupAddress,
+    dropAddress,
+    trackUrl,
+  });
+
+  return res
+    .status(200)
+    .json({ success: true, message: "Safety tracking email sent" });
+});
