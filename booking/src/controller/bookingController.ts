@@ -8,6 +8,86 @@ import { publishEvent } from "../config/rabbitmq.js";
 import crypto from "crypto";
 import { razorpay } from "../config/razorpay.js";
 
+interface InternalUserSummary {
+  _id: string;
+  name?: string;
+  email?: string;
+  familyEmail?: string;
+  image?: string;
+  location?: {
+    type?: string;
+    coordinates?: [number, number];
+  };
+}
+
+const isValidEmail = (value: unknown): value is string =>
+  typeof value === "string" &&
+  /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
+
+const buildLiveTrackUrl = (token: string) => {
+  const baseUrl = (process.env.FRONTEND_URL || "http://localhost:3000").replace(
+    /\/$/,
+    "",
+  );
+  return `${baseUrl}/track/${token}`;
+};
+
+const triggerSafetyEmailForBooking = async (
+  booking: InstanceType<typeof Booking>,
+  overrideFamilyEmail?: string,
+) => {
+  const [passenger, driver] = await Promise.all([
+    serviceApi
+      .get<InternalUserSummary>(
+        `${process.env.AUTH_SERVICE_URL}/internal/user/${booking.userId}`,
+      )
+      .catch(() => null),
+    serviceApi
+      .get<InternalUserSummary>(
+        `${process.env.AUTH_SERVICE_URL}/internal/user/${booking.driverId}`,
+      )
+      .catch(() => null),
+  ]);
+
+  const resolvedEmail = (
+    overrideFamilyEmail ||
+    booking.familyEmail ||
+    passenger?.familyEmail ||
+    ""
+  )
+    .trim()
+    .toLowerCase();
+
+  if (!isValidEmail(resolvedEmail)) {
+    return null;
+  }
+
+  if (!booking.liveShareToken) {
+    booking.liveShareToken = crypto.randomBytes(24).toString("hex");
+  }
+  booking.familyEmail = resolvedEmail;
+  booking.safetyEmailSentAt = new Date();
+  await booking.save();
+
+  const trackUrl = buildLiveTrackUrl(booking.liveShareToken);
+
+  await publishEvent("notification.safety", {
+    event: "SEND_RIDE_SAFETY_EMAIL",
+    payload: {
+      familyEmail: resolvedEmail,
+      passengerName: passenger?.name || "NextRide Passenger",
+      driverName: driver?.name || "NextRide Partner",
+      driverMobileNumber: booking.driverMobileNumber,
+      pickupAddress: booking.pickupAddress,
+      dropAddress: booking.dropAddress,
+      trackUrl,
+      bookingId: booking._id.toString(),
+    },
+  });
+
+  return { familyEmail: resolvedEmail, trackUrl };
+};
+
 export const createBooking = tryCatch(
   async (req: AuthenticatedRequest, res) => {
     const {
@@ -20,6 +100,7 @@ export const createBooking = tryCatch(
       userMobileNumber,
       driverMobileNumber,
       baseFare,
+      familyEmail,
     } = req.body;
 
     if (!req.user || !req.user._id) {
@@ -97,6 +178,10 @@ export const createBooking = tryCatch(
       );
     }
 
+    const normalizedFamilyEmail = isValidEmail(familyEmail)
+      ? familyEmail.trim().toLowerCase()
+      : undefined;
+
     const booking = await Booking.create({
       userId: req.user?._id,
       driverId: partnerId,
@@ -117,6 +202,7 @@ export const createBooking = tryCatch(
       driverMobileNumber,
       fare: Number(baseFare),
       bookingStatus: "requested",
+      ...(normalizedFamilyEmail ? { familyEmail: normalizedFamilyEmail } : {}),
     });
 
     // sockit event emit for partner notifiy
@@ -632,9 +718,18 @@ export const startRideByPartner = tryCatch(
       );
     }
 
+    if (!booking.liveShareToken) {
+      booking.liveShareToken = crypto.randomBytes(24).toString("hex");
+    }
     booking.bookingStatus = "started";
 
     await booking.save();
+
+    try {
+      await triggerSafetyEmailForBooking(booking);
+    } catch (error) {
+      console.log("Safety email notification failed but ride started", error);
+    }
 
     try {
       await publishEvent("notify-user-by-partner", {
@@ -651,6 +746,114 @@ export const startRideByPartner = tryCatch(
     return sendSuccess(res, "Ride started successfully", booking);
   },
 );
+
+export const shareRideWithFamily = tryCatch(
+  async (req: AuthenticatedRequest, res) => {
+    if (!req.user?._id) {
+      return sendError(res, "Please Login First", null, 401);
+    }
+
+    const { bookingId } = req.params;
+    const { familyEmail } = req.body;
+
+    if (!bookingId) {
+      return sendError(res, "Booking id is required", null, 400);
+    }
+
+    if (!isValidEmail(familyEmail)) {
+      return sendError(
+        res,
+        "Please enter a valid family member email address",
+        null,
+        400,
+      );
+    }
+
+    const booking = await Booking.findOne({
+      _id: bookingId,
+      userId: req.user._id,
+      bookingStatus: { $in: ["confirmed", "started"] },
+    });
+
+    if (!booking) {
+      return sendError(res, "Active ride booking not found", null, 404);
+    }
+
+    const result = await triggerSafetyEmailForBooking(
+      booking,
+      familyEmail.trim().toLowerCase(),
+    );
+
+    if (!result) {
+      return sendError(res, "Unable to send safety email", null, 400);
+    }
+
+    return sendSuccess(
+      res,
+      "Live location tracking link sent to family member",
+      {
+        familyEmail: result.familyEmail,
+        liveShareToken: booking.liveShareToken,
+        trackUrl: result.trackUrl,
+        safetyEmailSentAt: booking.safetyEmailSentAt,
+      },
+    );
+  },
+);
+
+export const getPublicLiveTrack = tryCatch(async (req, res) => {
+  const { token } = req.params;
+
+  if (!token || typeof token !== "string") {
+    return sendError(res, "Tracking token is required", null, 400);
+  }
+
+  const booking = await Booking.findOne({ liveShareToken: token });
+
+  if (!booking) {
+    return sendError(res, "Tracking link is invalid or expired", null, 404);
+  }
+
+  const isActiveRide =
+    booking.bookingStatus === "confirmed" ||
+    booking.bookingStatus === "started";
+
+  const [passenger, driver] = await Promise.all([
+    serviceApi
+      .get<InternalUserSummary>(
+        `${process.env.AUTH_SERVICE_URL}/internal/user/${booking.userId}`,
+      )
+      .catch(() => null),
+    serviceApi
+      .get<InternalUserSummary>(
+        `${process.env.AUTH_SERVICE_URL}/internal/user/${booking.driverId}`,
+      )
+      .catch(() => null),
+  ]);
+
+  return sendSuccess(res, "Live tracking data fetched", {
+    booking: {
+      _id: booking._id,
+      bookingStatus: booking.bookingStatus,
+      pickupAddress: booking.pickupAddress,
+      dropAddress: booking.dropAddress,
+      pickupLocation: booking.pickupLocation,
+      dropLocation: booking.dropLocation,
+      driverMobileNumber: booking.driverMobileNumber,
+      createdAt: booking.createdAt,
+      updatedAt: booking.updatedAt,
+    },
+    passenger: {
+      name: passenger?.name || "NextRide Passenger",
+      location: isActiveRide ? passenger?.location || null : null,
+    },
+    driver: {
+      name: driver?.name || "NextRide Partner",
+      image: driver?.image || null,
+      location: isActiveRide ? driver?.location || null : null,
+    },
+  });
+});
 
 export const cancelRideByPartner = tryCatch(
   async (req: AuthenticatedRequest, res) => {

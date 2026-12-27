@@ -14,10 +14,12 @@ import {
   getMyActiveBooking,
   getPartnerActiveRide,
   getPartnerBookings,
+  getPublicLiveTrack,
   getRideDetailsAndBookingDetailsForUser,
   getUserRide,
   razorpayWebhook,
   rejectBookingByPartner,
+  shareRideWithFamily,
   startRideByPartner,
   verifyDropOtpAndCompleteRide,
   verifyPayment,
@@ -54,6 +56,8 @@ router.get(
   getRideDetailsAndBookingDetailsForUser,
 );
 router.patch("/start-ride/:bookingId", isAuth, startRideByPartner);
+router.post("/share-ride/:bookingId", isAuth, shareRideWithFamily);
+router.get("/public/track/:token", getPublicLiveTrack);
 router.patch("/cancel-ride/:bookingId", isAuth, cancelRideByPartner);
 router.patch("/complete-ride/:bookingId", isAuth, completeRideByPartner);
 router.patch("/cancel-ride-by-user/:bookingId", isAuth, cancelRideByUser);

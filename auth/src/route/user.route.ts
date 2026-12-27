@@ -1,6 +1,7 @@
 import express from "express";
 import {
   addmobileNumber,
+  addFamilyEmail,
   checkPartnerOnboardingStatusIS6,
   findTotalPartner,
   getCurrentUser,
@@ -39,6 +40,7 @@ router.post("/admin/video-kyc/result", isAuth, handleVideoKycResult);
 router.post("/admin/video-kyc/re-apply", isAuth, handlePartnerVideoKysReApply);
 router.post("/get-partnet-with-in-5km", isAuth, getPartnerWithIn5_Km);
 router.post("/add-user-mobileNumber", isAuth, addmobileNumber);
+router.post("/add-family-email", isAuth, addFamilyEmail);
 router.get(
   "/find/:finderRole/:finderId",
   verifyInternalCommunication,

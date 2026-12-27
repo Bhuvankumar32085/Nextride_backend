@@ -8,6 +8,7 @@ interface IUser extends Document {
   googleId?: string;
   isVerifiedEmail: boolean;
   mobileNumber?: string;
+  familyEmail?: string;
   image?: string;
   role: "user" | "partner" | "admin";
   partnerStatus: "pending" | "approved" | "rejected";
@@ -36,6 +37,7 @@ const userSchema = new mongoose.Schema<IUser>(
     googleId: { type: String },
     isVerifiedEmail: { type: Boolean, default: false },
     mobileNumber: { type: String },
+    familyEmail: { type: String, trim: true, lowercase: true },
     image: { type: String },
     password: { type: String },
     partnerStatus: {

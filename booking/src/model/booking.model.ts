@@ -35,6 +35,9 @@ export interface IBooking extends Document {
 
   userMobileNumber: string;
   driverMobileNumber: string;
+  familyEmail?: string;
+  liveShareToken?: string;
+  safetyEmailSentAt?: Date;
 
   bookingStatus: IBookingStatus;
 
@@ -143,6 +146,22 @@ const bookingSchema = new mongoose.Schema<IBooking>(
     driverMobileNumber: {
       type: String,
       required: true,
+    },
+
+    familyEmail: {
+      type: String,
+      trim: true,
+      lowercase: true,
+    },
+
+    liveShareToken: {
+      type: String,
+      index: true,
+      sparse: true,
+    },
+
+    safetyEmailSentAt: {
+      type: Date,
     },
 
     cancelledBy: {

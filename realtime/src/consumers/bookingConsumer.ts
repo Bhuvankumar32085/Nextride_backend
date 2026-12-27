@@ -1,5 +1,6 @@
 import { connectRabbitMQ } from "../queues/rabbitmq.js";
 import { emitToUser } from "../realtime/emitters/emitToUser.js";
+import { getIO } from "../realtime/socket.js";
 
 export const notifyPartnerForBooking = async () => {
   const channel = await connectRabbitMQ();
@@ -84,6 +85,12 @@ export const notifyUserForBookingByPartner = async () => {
         emitToUser(userId, "NOTIFY_USER_RIDE_COMPLETED", {
           booking,
         });
+        if (booking?._id) {
+          getIO()
+            .of("/track")
+            .to(String(booking._id))
+            .emit("TRACK_RIDE_STATUS", { bookingStatus: "completed" });
+        }
       }
 
       if (data.event === "NOTIFY_USER_FOR_OTP") {
@@ -100,6 +107,12 @@ export const notifyUserForBookingByPartner = async () => {
         emitToUser(userId, "NOTIFY_USER_RIDE_STARTED", {
           booking,
         });
+        if (booking?._id) {
+          getIO()
+            .of("/track")
+            .to(String(booking._id))
+            .emit("TRACK_RIDE_STATUS", { bookingStatus: "started" });
+        }
       }
 
       if (data.event === "NOTIFY_USER_RIDE_CANCELLED") {
@@ -109,6 +122,12 @@ export const notifyUserForBookingByPartner = async () => {
           booking,
           reason,
         });
+        if (booking?._id) {
+          getIO()
+            .of("/track")
+            .to(String(booking._id))
+            .emit("TRACK_RIDE_STATUS", { bookingStatus: "cancelled" });
+        }
       }
 
       channel.ack(msg);

@@ -5,6 +5,15 @@ import { emitToUser } from "./emitters/emitToUser.js";
 import ChatMessage from "../model/chat.model.js";
 
 export const socketHandler = (io: Server) => {
+  const trackNsp = io.of("/track");
+  trackNsp.on("connection", (trackSocket) => {
+    trackSocket.on("JOIN_TRACK_ROOM", ({ bookingId }: { bookingId?: string }) => {
+      if (typeof bookingId === "string" && bookingId.trim()) {
+        trackSocket.join(bookingId.trim());
+      }
+    });
+  });
+
   io.on("connection", async (socket: AuthenticatedSocket) => {
     // personal room
     socket.join(socket.user!._id);
@@ -60,8 +69,44 @@ export const socketHandler = (io: Server) => {
             latitude,
             longitude,
           });
+          if (bookingId) {
+            trackNsp.to(String(bookingId)).emit("TRACK_PARTNER_LOCATION", {
+              bookingId,
+              latitude,
+              longitude,
+            });
+          }
         } catch (error) {
           console.log("PARTNER_LOCATION_UPDATE ERROR", error);
+        }
+      },
+    );
+
+    socket.on(
+      "USER_RIDE_LOCATION_UPDATE",
+      ({
+        bookingId,
+        latitude,
+        longitude,
+      }: {
+        bookingId?: string;
+        latitude?: number;
+        longitude?: number;
+      }) => {
+        try {
+          if (
+            bookingId &&
+            typeof latitude === "number" &&
+            typeof longitude === "number"
+          ) {
+            trackNsp.to(String(bookingId)).emit("TRACK_USER_LOCATION", {
+              bookingId,
+              latitude,
+              longitude,
+            });
+          }
+        } catch (error) {
+          console.log("USER_RIDE_LOCATION_UPDATE ERROR", error);
         }
       },
     );

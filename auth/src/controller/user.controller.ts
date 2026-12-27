@@ -964,6 +964,41 @@ export const addmobileNumber = tryCatch(
   },
 );
 
+export const addFamilyEmail = tryCatch(
+  async (req: AuthenticatedRequest, res) => {
+    if (!req.user?._id) {
+      return res.status(401).json({
+        success: false,
+        message: "Please Login First",
+        data: null,
+      });
+    }
+
+    const { familyEmail } = req.body;
+    const trimmedEmail = typeof familyEmail === "string" ? familyEmail.trim().toLowerCase() : "";
+
+    if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      return res.status(400).json({
+        success: false,
+        message: "Please enter a valid family email address",
+        data: null,
+      });
+    }
+
+    const user = await User.findByIdAndUpdate(
+      req.user._id,
+      { familyEmail: trimmedEmail },
+      { new: true },
+    ).select("-password");
+
+    return res.status(200).json({
+      success: true,
+      message: "Family safety email saved successfully",
+      data: user,
+    });
+  },
+);
+
 export const getUserByIdInternal = tryCatch(async (req, res) => {
   const { userId } = req.params;
 
