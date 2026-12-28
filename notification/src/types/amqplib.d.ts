@@ -5,6 +5,7 @@ declare module "amqplib" {
 
   export interface Channel {
     assertQueue(queue: string, options?: { durable?: boolean }): Promise<unknown>;
+    prefetch(count: number): Promise<unknown>;
     consume(
       queue: string,
       onMessage: (msg: ConsumeMessage | null) => void | Promise<void>,

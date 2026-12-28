@@ -25,6 +25,8 @@ const PartnerDocsSchema = new mongoose.Schema<IPartnerDocs>(
     owner: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
+      required: true,
+      unique: true,
     },
     aadharCardUrl: {
       public_id: { type: String },

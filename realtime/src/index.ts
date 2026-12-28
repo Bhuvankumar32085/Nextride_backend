@@ -1,7 +1,8 @@
-import express from "express";
+import express, { NextFunction, Request, Response } from "express";
 import dotenv from "dotenv";
 import cors from "cors";
 import http from "http";
+import mongoose from "mongoose";
 import { initSocket } from "./realtime/socket.js";
 import { socketHandler } from "./realtime/socketHandler.js";
 import {
@@ -19,22 +20,39 @@ import chartRoute from "./route/chat.route.js";
 import { connectDB } from "./configs/db.js";
 dotenv.config();
 
+if (!process.env.JWT_SECRET) {
+  throw new Error(
+    "JWT_SECRET environment variable is required in Realtime service",
+  );
+}
+
+const allowedOrigin = (process.env.FRONTEND_URL || "").trim();
+
 const app = express();
 app.use(
   cors({
-    origin: process.env.FRONTEND_URL,
+    origin: allowedOrigin || false,
     credentials: true,
   }),
 );
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: "1mb" }));
+app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 
 const PORT = process.env.PORT || 5004;
 const server = http.createServer(app);
 const io = initSocket(server);
 
-app.get("/", (_, res) => {
+app.get("/", (_req, res) => {
   res.send("Realtime Service Running");
+});
+
+app.get("/health", (_req, res) => {
+  const dbReady = mongoose.connection.readyState === 1;
+  res.status(dbReady ? 200 : 503).json({
+    success: dbReady,
+    service: "realtime",
+    dbReady,
+  });
 });
 
 socketHandler(io);
@@ -56,13 +74,34 @@ const initConsumers = async () => {
   }
 };
 
-initConsumers();
-
 app.use(chartRoute);
 
-connectDB();
-server.listen(PORT, () => {
-  console.log(`Real Time service is running on port ${PORT}`);
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error("Unhandled Realtime service error:", err);
+  res.status(500).json({ success: false, message: "Internal server error" });
 });
 
- // check ci cd test 1 commit
+const startServer = async () => {
+  try {
+    await connectDB();
+    await initConsumers();
+    server.listen(PORT, () => {
+      console.log(`Real Time service is running on port ${PORT}`);
+    });
+
+    const shutdown = async () => {
+      io.close();
+      server.close(async () => {
+        await mongoose.connection.close();
+        process.exit(0);
+      });
+    };
+    process.on("SIGTERM", shutdown);
+    process.on("SIGINT", shutdown);
+  } catch (error) {
+    console.error("Failed to start Realtime service:", error);
+    process.exit(1);
+  }
+};
+
+startServer();

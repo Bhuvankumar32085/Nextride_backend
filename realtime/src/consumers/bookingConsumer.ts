@@ -6,6 +6,7 @@ export const notifyPartnerForBooking = async () => {
   const channel = await connectRabbitMQ();
   const queue = "notify-partner";
   await channel.assertQueue(queue, { durable: true });
+  await channel.prefetch(10);
 
   console.log("📥 Video KYC service listening...");
 
@@ -59,6 +60,7 @@ export const notifyUserForBookingByPartner = async () => {
   const channel = await connectRabbitMQ();
   const queue = "notify-user-by-partner";
   await channel.assertQueue(queue, { durable: true });
+  await channel.prefetch(10);
 
   console.log("📥 Video KYC service listening...");
 

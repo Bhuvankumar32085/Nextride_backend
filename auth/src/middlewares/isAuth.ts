@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from "express";
 import jwt, { JwtPayload } from "jsonwebtoken";
+import User from "../model/user.model.js";
 
 export interface IUser {
   _id: string;
@@ -18,8 +19,14 @@ export const isAuth = async (
   next: NextFunction,
 ): Promise<void> => {
   try {
+    const secret = process.env.JWT_SECRET;
+    if (!secret) {
+      res.status(500).json({ message: "Server configuration error" });
+      return;
+    }
+
     const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader?.startsWith("Bearer ")) {
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
       res.status(401).json({
         message: "Please Login - Header missing",
       });
@@ -32,22 +39,57 @@ export const isAuth = async (
       });
       return;
     }
-    const decodeToken = jwt.verify(
-      token,
-      process.env.JWT_SECRET as string,
-    ) as JwtPayload;
 
-    if (!decodeToken || !decodeToken.user) {
+    const decodeToken = jwt.verify(token, secret, {
+      algorithms: ["HS256"],
+    }) as JwtPayload;
+
+    if (!decodeToken?.user?._id) {
       res.status(401).json({
         message: "Invalid Token",
       });
       return;
     }
-    req.user = decodeToken.user;
+
+    const dbUser = await User.findById(decodeToken.user._id)
+      .select("_id name email role")
+      .lean();
+
+    if (!dbUser) {
+      res.status(401).json({
+        message: "User no longer exists",
+      });
+      return;
+    }
+
+    req.user = {
+      _id: dbUser._id.toString(),
+      name: dbUser.name,
+      email: dbUser.email,
+      role: dbUser.role,
+    };
     next();
-  } catch (error) {
-    res.status(500).json({
-      message: "Please Login",
+  } catch {
+    res.status(401).json({
+      message: "Invalid or expired token",
     });
   }
+};
+
+export const requireRole = (...roles: Array<IUser["role"]>) => {
+  return (
+    req: AuthenticatedRequest,
+    res: Response,
+    next: NextFunction,
+  ): void => {
+    if (!req.user || !roles.includes(req.user.role)) {
+      res.status(403).json({
+        success: false,
+        message: "Forbidden: insufficient permissions",
+        data: null,
+      });
+      return;
+    }
+    next();
+  };
 };

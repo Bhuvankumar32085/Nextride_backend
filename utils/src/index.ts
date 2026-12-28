@@ -8,15 +8,17 @@ dotenv.config();
 
 console.log("FRONTEND_URL =", process.env.FRONTEND_URL);
 
+const allowedOrigin = (process.env.FRONTEND_URL || "").trim();
+
 const app = express();
 app.use(
   cors({
-    origin: process.env.FRONTEND_URL, // frontend URL
+    origin: allowedOrigin || false,
     credentials: true,
   }),
 );
-app.use(express.json({ limit: "50mb" }));
-app.use(express.urlencoded({ extended: true, limit: "50mb" }));
+app.use(express.json({ limit: "25mb" }));
+app.use(express.urlencoded({ extended: true, limit: "25mb" }));
 
 const { CLOUDINARTY_CLOUD_NAME, CLOUDINARTY_API_KEY, CLOUDINARTY_API_SECRET } =
   process.env;
@@ -40,7 +42,9 @@ cloudinary.config({
 
 const PORT = process.env.PORT || 5003;
 
-startOnboardingConsumer();
+startOnboardingConsumer().catch((error) => {
+  console.error("⚠️ Warning: Utils RabbitMQ consumer failed to start:", error);
+});
 
 app.get("/api/v1/cloudinary/health", (_, res) => {
   res.status(200).json({

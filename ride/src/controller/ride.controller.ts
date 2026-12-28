@@ -7,8 +7,15 @@ import generateBase64Image from "../middlewares/datauri.js";
 import axios from "axios";
 import PartnerDocs from "../model/partnerDocs.model.js";
 import PartnerBank from "../model/partnerbanc.model.js";
-import jwt, { JwtPayload } from "jsonwebtoken";
-import { on } from "cluster";
+import jwt from "jsonwebtoken";
+
+const ALLOWED_VEHICLE_TYPES = new Set([
+  "car",
+  "bike",
+  "loading",
+  "truck",
+  "auto",
+]);
 
 export const addVehicleAndUpdate = tryCatch(
   async (req: AuthenticatedRequest, res) => {
@@ -19,14 +26,30 @@ export const addVehicleAndUpdate = tryCatch(
       return;
     }
 
-    let { type, number, vehcleModel } = req.body;
+    const rawType = req.body?.type;
+    const rawNumber = req.body?.number;
+    const rawModel = req.body?.vehcleModel;
 
-    if (!type || !number || !vehcleModel) {
+    if (
+      typeof rawType !== "string" ||
+      typeof rawNumber !== "string" ||
+      typeof rawModel !== "string" ||
+      !rawType.trim() ||
+      !rawNumber.trim() ||
+      !rawModel.trim()
+    ) {
       res.status(400).json({ message: "Missing required fields" });
       return;
     }
 
-    number = number.toUpperCase();
+    const type = rawType.trim() as "car" | "bike" | "loading" | "truck" | "auto";
+    if (!ALLOWED_VEHICLE_TYPES.has(type)) {
+      res.status(400).json({ message: "Invalid vehicle type" });
+      return;
+    }
+
+    const number = rawNumber.trim().toUpperCase();
+    const vehcleModel = rawModel.trim();
 
     //  check vehicle number is valid using regular expression (Standard + Commercial + BH series)
     const vehicleNumberRegex =
@@ -168,8 +191,9 @@ export const addDocuments = tryCatch(async (req: AuthenticatedRequest, res) => {
       },
       {
         headers: {
-          "x-service-secret": process.env.SERVICE_SECRET,
+          "x-service-secret": process.env.SERVICE_SECRET || "",
         },
+        timeout: 20000,
       },
     );
 
@@ -378,9 +402,9 @@ export const addBankDetails = tryCatch(
     );
 
     res.cookie("token", token, {
-      httpOnly: true, // 🔐 JS access nahi kar sakta
-      secure: false, // production me true (https)
-      sameSite: "lax",
+      httpOnly: true,
+      secure: process.env.NODE_ENV === "production",
+      sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
       maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
     });
 
@@ -440,8 +464,9 @@ export const getAdminDetails = tryCatch(
       `${process.env.AUTH_SERVICE_URL}/api/v1/user/admin/get-partners`,
       {
         headers: {
-          "x-service-secret": process.env.COMMUNICATION_SECRET,
+          "x-service-secret": process.env.COMMUNICATION_SECRET || "",
         },
+        timeout: 10000,
       },
     );
 
@@ -503,12 +528,12 @@ export const getPartnerFullDetails = tryCatch(
       });
     }
 
-    const { userId } = req.params;
+    const userId = String(req.params.userId || "");
 
-    if (!userId) {
+    if (!mongoose.isValidObjectId(userId)) {
       return res.status(400).json({
         success: false,
-        message: "User ID required",
+        message: "Valid User ID required",
         data: null,
       });
     }
@@ -516,11 +541,12 @@ export const getPartnerFullDetails = tryCatch(
     // AUTH SERVICE CALL
 
     const authResponse = await axios.get(
-      `${process.env.AUTH_SERVICE_URL}/api/v1/user/admin/user-details/${userId}`,
+      `${process.env.AUTH_SERVICE_URL}/api/v1/user/admin/user-details/${encodeURIComponent(userId)}`,
       {
         headers: {
-          "x-service-secret": process.env.COMMUNICATION_SECRET,
+          "x-service-secret": process.env.COMMUNICATION_SECRET || "",
         },
+        timeout: 10000,
       },
     );
 
@@ -581,6 +607,25 @@ export const addAndUpdatePartnerPriceDetails = tryCatch(
       });
     }
 
+    const baseFareNum = Number(baseFare);
+    const pricePerKmNum = Number(pricePerKM);
+    const waitingChargeNum = Number(waitingCharge);
+
+    if (
+      !Number.isFinite(baseFareNum) ||
+      !Number.isFinite(pricePerKmNum) ||
+      !Number.isFinite(waitingChargeNum) ||
+      baseFareNum < 0 ||
+      pricePerKmNum < 0 ||
+      waitingChargeNum < 0
+    ) {
+      return res.status(400).json({
+        message: "Fare values must be valid non-negative numbers",
+        data: null,
+        success: false,
+      });
+    }
+
     const existingVehicle = await Vehicle.findOne({
       owner: new mongoose.Types.ObjectId(user._id),
     });
@@ -595,9 +640,9 @@ export const addAndUpdatePartnerPriceDetails = tryCatch(
 
     const oldPublicId = existingVehicle.vehiclePhoto?.public_id;
 
-    existingVehicle.baseFare = Number(baseFare);
-    existingVehicle.pricePerKM = Number(pricePerKM);
-    existingVehicle.waitingCharge = Number(waitingCharge);
+    existingVehicle.baseFare = baseFareNum;
+    existingVehicle.pricePerKM = pricePerKmNum;
+    existingVehicle.waitingCharge = waitingChargeNum;
 
     let uploadedPhoto: any = null;
 
@@ -612,8 +657,9 @@ export const addAndUpdatePartnerPriceDetails = tryCatch(
           },
           {
             headers: {
-              "x-service-secret": process.env.SERVICE_SECRET,
+              "x-service-secret": process.env.SERVICE_SECRET || "",
             },
+            timeout: 15000,
           },
         );
 
@@ -654,11 +700,9 @@ export const addAndUpdatePartnerPriceDetails = tryCatch(
     if (oldPublicId && uploadedPhoto) {
       try {
         await publishEvent("media.delete", {
-          event: "MEDIA_DELETE",
-
+          event: "PARTNER_ONBOARDING_DELETE_OLD_DOCS",
           payload: {
             userId: user._id.toString(),
-
             publicIds: [oldPublicId],
           },
         });
@@ -700,24 +744,44 @@ export const getPendiingVehicleForAdmin = tryCatch(
     }
 
     // auth service me check karna hoga ki onboarding step 6 complete hai ya nahi taki pending vehicle wale hi dikhe admin ko
-    let partnerIds;
+    let partnerIds: Array<{ _id: string } | string> = [];
     try {
       const { data } = await axios.get(
         `${process.env.AUTH_SERVICE_URL}/api/v1/user/admin/check-partner-onboarding`,
         {
           headers: {
-            "x-service-secret": process.env.COMMUNICATION_SECRET,
+            "x-service-secret": process.env.COMMUNICATION_SECRET || "",
           },
+          timeout: 10000,
         },
       );
-      partnerIds = data.data.partnerIds;
+      partnerIds = data.data?.partnerIds || [];
     } catch (error) {
       console.error("Error fetching pending vehicles:", error);
+      return res.status(502).json({
+        success: false,
+        message: "Failed to verify partner onboarding status",
+        data: null,
+      });
+    }
+
+    const ownerObjectIds = partnerIds
+      .map((item: any) => (typeof item === "string" ? item : item?._id))
+      .filter((id: unknown): id is string => typeof id === "string" && mongoose.isValidObjectId(id));
+
+    if (!ownerObjectIds.length) {
+      return res.status(404).json({
+        success: false,
+        message: "No pending vehicles found",
+        data: null,
+      });
     }
 
     const pendingVehicles = await Vehicle.find({
-      owner: { $in: partnerIds },
-    });
+      owner: { $in: ownerObjectIds },
+    })
+      .limit(100)
+      .lean();
 
     if (!pendingVehicles.length) {
       return res.status(404).json({
@@ -745,12 +809,12 @@ export const handleApproveConfirmationForFinalReview = tryCatch(
       });
     }
 
-    const { vehicleId } = req.params;
+    const vehicleId = String(req.params.vehicleId || "");
 
-    if (!vehicleId) {
+    if (!mongoose.isValidObjectId(vehicleId)) {
       return res.status(400).json({
         success: false,
-        message: "Vehicle ID is required",
+        message: "Valid Vehicle ID is required",
         data: null,
       });
     }
@@ -828,13 +892,23 @@ export const handleRejectConfirmationForFinalReview = tryCatch(
       });
     }
 
-    const { vehicleId } = req.params;
-    const { reason } = req.body;
+    const vehicleId = String(req.params.vehicleId || "");
+    const rawReason = req.body?.reason;
 
-    if (!vehicleId) {
+    if (!mongoose.isValidObjectId(vehicleId)) {
       return res.status(400).json({
         success: false,
-        message: "Vehicle ID is required",
+        message: "Valid Vehicle ID is required",
+        data: null,
+      });
+    }
+
+    const reason =
+      typeof rawReason === "string" ? rawReason.trim() : "";
+    if (!reason) {
+      return res.status(400).json({
+        success: false,
+        message: "Rejection reason is required",
         data: null,
       });
     }
@@ -850,21 +924,9 @@ export const handleRejectConfirmationForFinalReview = tryCatch(
     }
 
     vehicle.status = "rejected";
-    // vehicle.reasonForRejection = reason;
+    vehicle.reasonForRejection = reason;
 
     await vehicle.save();
-
-    try {
-      await publishEvent("partner.rejected.reason.set", {
-        event: "PARTNER_REJECTED_REASON_SET",
-        payload: {
-          userId: vehicle.owner.toString(),
-          reason: reason,
-        },
-      });
-    } catch (error) {
-      console.log("Queue failed but API success", error);
-    }
 
     try {
       await publishEvent("partner.onboarding", {
@@ -903,10 +965,13 @@ export const handleRejectConfirmationForFinalReview = tryCatch(
 export const findPartnerByVehicleType = tryCatch(async (req, res) => {
   const { vehicleType } = req.body;
 
-  if (!vehicleType) {
+  if (
+    typeof vehicleType !== "string" ||
+    !ALLOWED_VEHICLE_TYPES.has(vehicleType)
+  ) {
     return res.status(400).json({
       success: false,
-      message: "vehicleType is required",
+      message: "Valid vehicleType is required",
       data: null,
     });
   }
@@ -914,11 +979,11 @@ export const findPartnerByVehicleType = tryCatch(async (req, res) => {
   const vehicles = await Vehicle.find({
     type: vehicleType,
     status: "approved",
-    // isActive: true,
   })
     .select(
       "_id owner type vehcleModel number baseFare pricePerKM waitingCharge vehiclePhoto",
     )
+    .limit(200)
     .lean();
 
   const ownerIds = vehicles.map((vehicle) => vehicle.owner.toString());
@@ -929,5 +994,35 @@ export const findPartnerByVehicleType = tryCatch(async (req, res) => {
     totalVehicles: vehicles.length,
     ownerIds,
     data: vehicles,
+  });
+});
+
+export const getVehicleByIdInternal = tryCatch(async (req, res) => {
+  const vehicleId = String(req.params.vehicleId || "");
+
+  if (!mongoose.isValidObjectId(vehicleId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Valid vehicleId is required",
+      data: null,
+    });
+  }
+
+  const vehicle = await Vehicle.findById(vehicleId)
+    .select("_id owner type vehcleModel number baseFare pricePerKM waitingCharge status")
+    .lean();
+
+  if (!vehicle) {
+    return res.status(404).json({
+      success: false,
+      message: "Vehicle not found",
+      data: null,
+    });
+  }
+
+  return res.status(200).json({
+    success: true,
+    message: "Vehicle fetched successfully",
+    data: vehicle,
   });
 });

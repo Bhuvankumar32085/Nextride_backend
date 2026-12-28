@@ -17,6 +17,8 @@ const PartnerBankSchema = new mongoose.Schema<IPartnerBank>(
     owner: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
+      required: true,
+      unique: true,
     },
     accountHolderName: { type: String, required: true },
     accountNumber: { type: String, required: true },

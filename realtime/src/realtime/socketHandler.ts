@@ -1,23 +1,53 @@
+import mongoose from "mongoose";
 import { Server } from "socket.io";
 import { AuthenticatedSocket } from "./socketAuth.js";
 import { publishEvent } from "../queues/publisher.js";
 import { emitToUser } from "./emitters/emitToUser.js";
 import ChatMessage from "../model/chat.model.js";
+import BookingRef from "../model/booking.model.js";
 
 export const socketHandler = (io: Server) => {
   const trackNsp = io.of("/track");
   trackNsp.on("connection", (trackSocket) => {
-    trackSocket.on("JOIN_TRACK_ROOM", ({ bookingId }: { bookingId?: string }) => {
-      if (typeof bookingId === "string" && bookingId.trim()) {
-        trackSocket.join(bookingId.trim());
-      }
-    });
+    trackSocket.on(
+      "JOIN_TRACK_ROOM",
+      async ({
+        bookingId,
+        token,
+      }: {
+        bookingId?: string;
+        token?: string;
+      }) => {
+        try {
+          if (
+            typeof bookingId !== "string" ||
+            typeof token !== "string" ||
+            !mongoose.isValidObjectId(bookingId.trim()) ||
+            !token.trim()
+          ) {
+            return;
+          }
+
+          const booking = await BookingRef.findOne({
+            _id: bookingId.trim(),
+            liveShareToken: token.trim(),
+          })
+            .select("_id")
+            .lean();
+
+          if (booking) {
+            trackSocket.join(bookingId.trim());
+          }
+        } catch (err) {
+          console.error("JOIN_TRACK_ROOM error:", err);
+        }
+      },
+    );
   });
 
   io.on("connection", async (socket: AuthenticatedSocket) => {
     // personal room
     socket.join(socket.user!._id);
-    // user ko es personal room me join kara agar bo labtop mobile dono se login h to dono devices pe same notifications mile
 
     console.log("Join user", socket.user!._id);
 
@@ -31,6 +61,14 @@ export const socketHandler = (io: Server) => {
     // event for lat lon update
     socket.on("user:location:update", async ({ lat, lon, timestamp }) => {
       try {
+        if (
+          typeof lat !== "number" ||
+          typeof lon !== "number" ||
+          !Number.isFinite(lat) ||
+          !Number.isFinite(lon)
+        ) {
+          return;
+        }
         await publishEvent("user.location", {
           event: "USER_LOCATION_UPDATED",
           payload: {
@@ -45,16 +83,42 @@ export const socketHandler = (io: Server) => {
       }
     });
 
-    socket.on("SEND_MESSAGE", async ({ receiverId, message, bookingId }) => {
+    socket.on("SEND_MESSAGE", async ({ message, bookingId }) => {
       try {
-        io.to(receiverId).emit("RECEIVE_MESSAGE", message);
-        await ChatMessage.create({
+        if (
+          typeof bookingId !== "string" ||
+          !mongoose.isValidObjectId(bookingId) ||
+          typeof message?.text !== "string" ||
+          !message.text.trim()
+        ) {
+          return;
+        }
+
+        const booking = await BookingRef.findById(bookingId)
+          .select("userId driverId")
+          .lean();
+
+        if (!booking) return;
+
+        const senderId = socket.user!._id.toString();
+        const isPassenger = booking.userId === senderId;
+        const isDriver = booking.driverId === senderId;
+        if (!isPassenger && !isDriver) return;
+
+        const authoritativeReceiverId = isPassenger
+          ? booking.driverId
+          : booking.userId;
+        const authoritativeRole = isDriver ? "partner" : "user";
+
+        const saved = await ChatMessage.create({
           bookingId,
-          senderId: message.senderId,
-          receiverId,
-          role: message.role,
-          text: message.text,
+          senderId,
+          receiverId: authoritativeReceiverId,
+          role: authoritativeRole,
+          text: message.text.trim().slice(0, 1000),
         });
+
+        io.to(authoritativeReceiverId).emit("RECEIVE_MESSAGE", saved);
       } catch (error) {
         console.log(error);
       }
@@ -62,20 +126,43 @@ export const socketHandler = (io: Server) => {
 
     socket.on(
       "PARTNER_LOCATION_UPDATE",
-      ({ userId, bookingId, latitude, longitude }) => {
+      async ({ bookingId, latitude, longitude }) => {
         try {
-          emitToUser(userId, "USER_TRACK_PARTNER_LOCATION", {
+          if (
+            socket.user?.role !== "partner" ||
+            typeof bookingId !== "string" ||
+            !mongoose.isValidObjectId(bookingId) ||
+            typeof latitude !== "number" ||
+            typeof longitude !== "number" ||
+            !Number.isFinite(latitude) ||
+            !Number.isFinite(longitude)
+          ) {
+            return;
+          }
+
+          const booking = await BookingRef.findById(bookingId)
+            .select("userId driverId bookingStatus")
+            .lean();
+
+          if (
+            !booking ||
+            booking.driverId !== socket.user._id.toString() ||
+            (booking.bookingStatus !== "confirmed" &&
+              booking.bookingStatus !== "started")
+          ) {
+            return;
+          }
+
+          emitToUser(booking.userId, "USER_TRACK_PARTNER_LOCATION", {
             bookingId,
             latitude,
             longitude,
           });
-          if (bookingId) {
-            trackNsp.to(String(bookingId)).emit("TRACK_PARTNER_LOCATION", {
-              bookingId,
-              latitude,
-              longitude,
-            });
-          }
+          trackNsp.to(String(bookingId)).emit("TRACK_PARTNER_LOCATION", {
+            bookingId,
+            latitude,
+            longitude,
+          });
         } catch (error) {
           console.log("PARTNER_LOCATION_UPDATE ERROR", error);
         }
@@ -84,7 +171,7 @@ export const socketHandler = (io: Server) => {
 
     socket.on(
       "USER_RIDE_LOCATION_UPDATE",
-      ({
+      async ({
         bookingId,
         latitude,
         longitude,
@@ -95,16 +182,34 @@ export const socketHandler = (io: Server) => {
       }) => {
         try {
           if (
-            bookingId &&
-            typeof latitude === "number" &&
-            typeof longitude === "number"
+            typeof bookingId !== "string" ||
+            !mongoose.isValidObjectId(bookingId) ||
+            typeof latitude !== "number" ||
+            typeof longitude !== "number" ||
+            !Number.isFinite(latitude) ||
+            !Number.isFinite(longitude)
           ) {
-            trackNsp.to(String(bookingId)).emit("TRACK_USER_LOCATION", {
-              bookingId,
-              latitude,
-              longitude,
-            });
+            return;
           }
+
+          const booking = await BookingRef.findById(bookingId)
+            .select("userId bookingStatus")
+            .lean();
+
+          if (
+            !booking ||
+            booking.userId !== socket.user!._id.toString() ||
+            (booking.bookingStatus !== "confirmed" &&
+              booking.bookingStatus !== "started")
+          ) {
+            return;
+          }
+
+          trackNsp.to(String(bookingId)).emit("TRACK_USER_LOCATION", {
+            bookingId,
+            latitude,
+            longitude,
+          });
         } catch (error) {
           console.log("USER_RIDE_LOCATION_UPDATE ERROR", error);
         }
@@ -115,7 +220,8 @@ export const socketHandler = (io: Server) => {
     socket.on("disconnect", async () => {
       console.log("Disconnected:", socket.user?._id);
       if (socket.user?._id) {
-        const remainingSockets = io.sockets.adapter.rooms.get(socket.user._id)?.size || 0;
+        const remainingSockets =
+          io.sockets.adapter.rooms.get(socket.user._id)?.size || 0;
         if (remainingSockets === 0) {
           try {
             await publishEvent("user.status", {
@@ -132,73 +238,3 @@ export const socketHandler = (io: Server) => {
     });
   });
 };
-
-// ======================================================
-// PERSONAL ROOM EXAMPLE
-// ======================================================
-
-/*
-
-Suppose:
-
-User ID = 12345
-
-User login karta hai:
-
-1. Mobile se
-2. Laptop se
-
-To dono devices ka alag socket ID hoga:
-
-Mobile Socket:
-socket.id = abc111
-
-Laptop Socket:
-socket.id = xyz999
-
-But dono same personal room join karenge:
-
-socket.join("12345")
-
-Internally Socket.IO kuch aisa store karta hai:
-
-rooms = {
-  "12345": ["abc111", "xyz999"]
-}
-
-Ab agar backend ye event emit kare:
-
-io.to("12345").emit("new-notification", {
-  message: "Ride Accepted"
-});
-
-To:
-✅ mobile ko notification milega
-✅ laptop ko notification milega
-
-Iska biggest advantage:
-
-Hume socket IDs manage nahi karne padte.
-Sirf userId enough hai.
-
-Real-world use cases:
-
-- realtime notifications
-- force logout
-- ride updates
-- video call events
-- KYC rejection
-- chat messages
-- online status
-
-Example:
-
-Admin rejects partner KYC:
-
-io.to(partnerId).emit("video-kyc-rejected");
-
-To partner ke jitne bhi devices connected honge
-sab pe realtime event chala jayega.
-
-*/
-// ======================================================

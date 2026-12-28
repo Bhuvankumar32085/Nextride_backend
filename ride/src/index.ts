@@ -1,22 +1,37 @@
-import express from "express";
+import express, { NextFunction, Request, Response } from "express";
 import dotenv from "dotenv";
 import cors from "cors";
+import mongoose from "mongoose";
 import { connectDB } from "./config/db.js";
 import userRoutes from "./route/ride.router.js";
 import { startPartnerApprovedConsumer } from "./consumer/onboarding.consumer.js";
 dotenv.config();
 
+if (!process.env.JWT_SECRET) {
+  throw new Error("JWT_SECRET environment variable is required in Ride service");
+}
+
 const app = express();
 const PORT = process.env.PORT || 5002;
+const allowedOrigin = (process.env.FRONTEND_URL || "").trim();
 
 app.use(
   cors({
-    origin: process.env.FRONTEND_URL, // frontend URL
+    origin: allowedOrigin || false,
     credentials: true,
   }),
 );
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: "2mb" }));
+app.use(express.urlencoded({ extended: true, limit: "2mb" }));
+
+app.get("/health", (_req, res) => {
+  const dbReady = mongoose.connection.readyState === 1;
+  res.status(dbReady ? 200 : 503).json({
+    success: dbReady,
+    service: "ride",
+    dbReady,
+  });
+});
 
 const initConsumers = async () => {
   try {
@@ -27,19 +42,37 @@ const initConsumers = async () => {
   }
 };
 
-initConsumers();
-
 app.use("/api/v1/ride", userRoutes);
 
-connectDB()
-  .then(() => {
-    console.log("Connected to the database successfully");
-    app.listen(PORT, () => {
+app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+  if (err?.name === "MulterError" || err?.message?.includes("Only JPEG")) {
+    res.status(400).json({ success: false, message: err.message });
+    return;
+  }
+  console.error("Unhandled Ride service error:", err);
+  res.status(500).json({ success: false, message: "Internal server error" });
+});
+
+const startServer = async () => {
+  try {
+    await connectDB();
+    await initConsumers();
+    const server = app.listen(PORT, () => {
       console.log(`Ride service is running on port ${PORT}`);
     });
-  })
-  .catch((error) => {
-    console.error("Failed to connect to the database:", error);
-  });
 
-   // check ci cd test 1 commit
+    const shutdown = async () => {
+      server.close(async () => {
+        await mongoose.connection.close();
+        process.exit(0);
+      });
+    };
+    process.on("SIGTERM", shutdown);
+    process.on("SIGINT", shutdown);
+  } catch (error) {
+    console.error("Failed to start Ride service:", error);
+    process.exit(1);
+  }
+};
+
+startServer();

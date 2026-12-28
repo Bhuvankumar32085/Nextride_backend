@@ -49,6 +49,7 @@ export interface IBooking extends Document {
 
   dropOtp?: string;
   dropOtpExpires?: Date | null;
+  dropOtpAttempts?: number;
 
   paymentDeadline?: Date;
 
@@ -223,6 +224,11 @@ const bookingSchema = new mongoose.Schema<IBooking>(
       type: Date,
     },
 
+    dropOtpAttempts: {
+      type: Number,
+      default: 0,
+    },
+
     paymentStatusForOnline: {
       type: String,
       enum: ["pending", "paid", "failed"],
@@ -251,6 +257,7 @@ bookingSchema.index({ dropLocation: "2dsphere" });
 bookingSchema.index({ driverId: 1, bookingStatus: 1, createdAt: -1 });
 bookingSchema.index({ userId: 1, bookingStatus: 1 });
 bookingSchema.index({ bookingStatus: 1, updatedAt: -1 });
+bookingSchema.index({ expireAt: 1 });
 
 const Booking = mongoose.model<IBooking>("Booking", bookingSchema);
 

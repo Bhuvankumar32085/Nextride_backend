@@ -1,27 +1,61 @@
-import express from "express";
+import express, { NextFunction, Request, Response } from "express";
 import dotenv from "dotenv";
 import cors from "cors";
+import mongoose from "mongoose";
 import userRoutes from "./route/notification.route.js";
 import { connectDB } from "./config/db.js";
 import { startSafetyEmailConsumer } from "./consumer/safety.consumer.js";
 dotenv.config();
 
+if (!process.env.JWT_SECRET) {
+  throw new Error(
+    "JWT_SECRET environment variable is required in Notification service",
+  );
+}
+
 const app = express();
 const PORT = process.env.PORT || 5001;
-app.use(cors());
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+const allowedOrigin = (process.env.FRONTEND_URL || "").trim();
 
-startSafetyEmailConsumer().catch((error) => {
-  console.error("⚠️ Warning: Notification RabbitMQ safety consumer failed:", error);
-});
+app.use(
+  cors({
+    origin: allowedOrigin || false,
+    credentials: true,
+  }),
+);
+app.use(express.json({ limit: "1mb" }));
+app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 
 app.use("/api/v1/notification", userRoutes);
 
-connectDB().then(() => {
-  app.listen(PORT, () => {
-    console.log(`Notification service is running on port ${PORT}`);
-  });
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error("Unhandled Notification service error:", err);
+  res.status(500).json({ success: false, message: "Internal server error" });
 });
 
- // check ci cd test 1 commit
+const startServer = async () => {
+  try {
+    await connectDB();
+    startSafetyEmailConsumer().catch((error) => {
+      console.error("⚠️ Warning: Notification RabbitMQ safety consumer failed:", error);
+    });
+
+    const server = app.listen(PORT, () => {
+      console.log(`Notification service is running on port ${PORT}`);
+    });
+
+    const shutdown = async () => {
+      server.close(async () => {
+        await mongoose.connection.close();
+        process.exit(0);
+      });
+    };
+    process.on("SIGTERM", shutdown);
+    process.on("SIGINT", shutdown);
+  } catch (error) {
+    console.error("Failed to start Notification service:", error);
+    process.exit(1);
+  }
+};
+
+startServer();

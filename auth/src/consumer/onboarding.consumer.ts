@@ -5,6 +5,7 @@ export const startOnboardingConsumer = async () => {
   const channel = await connectRabbitMQ();
   const queue = "partner.onboarding";
   await channel.assertQueue(queue, { durable: true });
+  await channel.prefetch(10);
 
 
   channel.consume(queue, async (msg) => {
@@ -34,6 +35,7 @@ export const startAddNumber = async () => {
   const channel = await connectRabbitMQ();
   const queue = "partner.number.add";
   await channel.assertQueue(queue, { durable: true });
+  await channel.prefetch(10);
 
 
   channel.consume(queue, async (msg) => {
@@ -65,6 +67,7 @@ export const changeRejectedReason = async () => {
   const channel = await connectRabbitMQ();
   const queue = "partner.rejected.reason";
   await channel.assertQueue(queue, { durable: true });
+  await channel.prefetch(10);
 
 
   channel.consume(queue, async (msg) => {
@@ -97,6 +100,7 @@ export const setRejectedReason = async () => {
   const channel = await connectRabbitMQ();
   const queue = "partner.rejected.reason.set";
   await channel.assertQueue(queue, { durable: true });
+  await channel.prefetch(10);
 
 
   channel.consume(queue, async (msg) => {
@@ -116,6 +120,16 @@ export const setRejectedReason = async () => {
           partnerStatus: "pending",
           rejectedReason: reason,
         });
+      } else if (data.event === "PARTNER_APPROVE_VEHICLE") {
+        const { userId } = data.payload;
+
+        if (!userId) {
+          throw new Error("User ID is required");
+        }
+
+        await User.findByIdAndUpdate(userId, {
+          rejectedReason: "",
+        });
       }
 
       channel.ack(msg);
@@ -130,6 +144,7 @@ export const locationUpdateRealTime = async () => {
   const channel = await connectRabbitMQ();
   const queue = "user.location";
   await channel.assertQueue(queue, { durable: true });
+  await channel.prefetch(25);
 
 
   channel.consume(queue, async (msg) => {
@@ -169,6 +184,7 @@ export const userStatusConsumer = async () => {
   await channel.assertQueue(queue, {
     durable: true,
   });
+  await channel.prefetch(25);
 
   channel.consume(queue, async (msg) => {
     if (!msg) return;
@@ -203,6 +219,7 @@ export const finalApproable = async () => {
   await channel.assertQueue(queue, {
     durable: true,
   });
+  await channel.prefetch(10);
 
   channel.consume(queue, async (msg) => {
     if (!msg) return;

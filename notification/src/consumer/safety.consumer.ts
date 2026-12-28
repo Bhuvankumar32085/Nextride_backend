@@ -5,6 +5,7 @@ export const startSafetyEmailConsumer = async () => {
   const channel = await connectRabbitMQ();
   const queue = "notification.safety";
   await channel.assertQueue(queue, { durable: true });
+  await channel.prefetch(5);
 
   console.log("🛡️ Notification safety email consumer listening...");
 

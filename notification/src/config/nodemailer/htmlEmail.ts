@@ -1,4 +1,13 @@
+const escapeHtml = (str: string) =>
+  str
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+
 export const sendVerificationEmailHtmlContent = (otp: string) => {
+  const safeOtp = escapeHtml(String(otp));
   return `
   <div style="font-family: Arial, sans-serif; background-color: #f4f6f8; padding: 20px;">
     
@@ -21,7 +30,7 @@ export const sendVerificationEmailHtmlContent = (otp: string) => {
           padding: 15px 25px;
           border-radius: 8px;
         ">
-          ${otp}
+          ${safeOtp}
         </span>
       </div>
 
@@ -45,14 +54,6 @@ export const sendVerificationEmailHtmlContent = (otp: string) => {
   </div>
   `;
 };
-
-const escapeHtml = (str: string) =>
-  str
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
 
 export interface SafetyEmailPayload {
   passengerName: string;

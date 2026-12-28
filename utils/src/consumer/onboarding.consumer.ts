@@ -29,8 +29,9 @@ export const startOnboardingConsumer = async () => {
   const queue = "media.delete";
 
   await channel.assertQueue(queue, { durable: true });
+  await channel.prefetch(5);
 
-  console.log("📥 Auth service listening...");
+  console.log("Auth service listening...");
 
   channel.consume(queue, async (msg) => {
     if (!msg) return;
@@ -50,7 +51,7 @@ export const startOnboardingConsumer = async () => {
 
       channel.ack(msg);
     } catch (err) {
-      console.error("❌ Error:", err);
+      console.error(" Error:", err);
       channel.nack(msg, false, false);
     }
   });

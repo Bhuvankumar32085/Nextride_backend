@@ -11,6 +11,7 @@ export const startPartnerApprovedConsumer = async () => {
   await channel.assertQueue(queue, {
     durable: true,
   });
+  await channel.prefetch(10);
 
   console.log("📥 Listening partner approved...");
 

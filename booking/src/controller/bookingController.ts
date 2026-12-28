@@ -1,4 +1,6 @@
 import axios from "axios";
+import mongoose from "mongoose";
+import { Request } from "express";
 import { AuthenticatedRequest } from "../middlewares/isAuth.js";
 import tryCatch from "../middlewares/tryCatch.js";
 import { serviceApi } from "../utils/serviceRequest.js";
@@ -12,6 +14,7 @@ interface InternalUserSummary {
   _id: string;
   name?: string;
   email?: string;
+  mobileNumber?: string;
   familyEmail?: string;
   image?: string;
   location?: {
@@ -19,6 +22,60 @@ interface InternalUserSummary {
     coordinates?: [number, number];
   };
 }
+
+interface InternalVehicleSummary {
+  _id: string;
+  owner: string;
+  baseFare?: number;
+  pricePerKM?: number;
+  status: string;
+}
+
+const timingSafeMatch = (a: string, b: string) => {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+};
+
+const haversineDistanceKm = (
+  lat1: number,
+  lon1: number,
+  lat2: number,
+  lon2: number,
+) => {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+  return R * (2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+};
+
+const computeRouteDistanceKm = async (
+  pLon: number,
+  pLat: number,
+  dLon: number,
+  dLat: number,
+): Promise<number> => {
+  try {
+    const res = await axios.get(
+      `https://router.project-osrm.org/route/v1/driving/${pLon},${pLat};${dLon},${dLat}?overview=false`,
+      { timeout: 3500 },
+    );
+    const meters = res.data?.routes?.[0]?.distance;
+    if (typeof meters === "number" && Number.isFinite(meters) && meters >= 0) {
+      return Number((meters / 1000).toFixed(2));
+    }
+  } catch {
+    // Fallback to Haversine if OSRM times out
+  }
+  return Number(haversineDistanceKm(pLat, pLon, dLat, dLon).toFixed(2));
+};
 
 const isValidEmail = (value: unknown): value is string =>
   typeof value === "string" &&
@@ -94,7 +151,7 @@ const triggerSafetyEmailForBooking = async (
         headers: {
           communication_secret: process.env.COMMUNICATION_SECRET || "",
         },
-        timeout: 55000,
+        timeout: 8000,
       },
     );
     return { familyEmail: resolvedEmail, trackUrl };
@@ -123,8 +180,6 @@ export const createBooking = tryCatch(
       pickupLocation,
       dropLocation,
       userMobileNumber,
-      driverMobileNumber,
-      baseFare,
       familyEmail,
     } = req.body;
 
@@ -133,25 +188,72 @@ export const createBooking = tryCatch(
     }
 
     if (
-      !partnerId ||
-      !vehicleId ||
-      !pickup ||
-      pickupLocation.length === 0 ||
-      dropLocation.length === 0
+      typeof partnerId !== "string" ||
+      typeof vehicleId !== "string" ||
+      !mongoose.isValidObjectId(partnerId) ||
+      !mongoose.isValidObjectId(vehicleId) ||
+      typeof pickup !== "string" ||
+      !pickup.trim() ||
+      typeof dropoff !== "string" ||
+      !dropoff.trim() ||
+      !Array.isArray(pickupLocation) ||
+      !Array.isArray(dropLocation) ||
+      pickupLocation.length !== 2 ||
+      dropLocation.length !== 2
     ) {
-      return sendError(
-        res,
-        "All feaild are required like driverMobileNumber... etc",
-      );
+      return sendError(res, "Valid booking details and coordinates are required");
     }
 
-    const driver = await serviceApi.get(
-      `${process.env.AUTH_SERVICE_URL}/find/partner/${partnerId}`,
+    const pLon = Number(pickupLocation[0]);
+    const pLat = Number(pickupLocation[1]);
+    const dLon = Number(dropLocation[0]);
+    const dLat = Number(dropLocation[1]);
+    if (
+      !Number.isFinite(pLon) ||
+      !Number.isFinite(pLat) ||
+      !Number.isFinite(dLon) ||
+      !Number.isFinite(dLat)
+    ) {
+      return sendError(res, "Invalid pickup or drop coordinates");
+    }
+
+    const rideServiceBase = (
+      process.env.RIDE_SERVICE_URL || "http://localhost:5002/api/v1/ride"
+    ).replace(/\/$/, "");
+
+    const [driver, vehicle] = await Promise.all([
+      serviceApi
+        .get<InternalUserSummary>(
+          `${process.env.AUTH_SERVICE_URL}/find/partner/${encodeURIComponent(partnerId)}`,
+        )
+        .catch(() => null),
+      serviceApi
+        .get<InternalVehicleSummary>(
+          `${rideServiceBase}/internal/vehicle/${encodeURIComponent(vehicleId)}`,
+        )
+        .catch(() => null),
+    ]);
+
+    if (!driver) {
+      return sendError(res, "Driver Not Found", null, 404);
+    }
+
+    if (
+      !vehicle ||
+      String(vehicle.owner) !== String(partnerId) ||
+      vehicle.status !== "approved"
+    ) {
+      return sendError(res, "Approved vehicle not found for this partner", null, 400);
+    }
+
+    const distanceKm = await computeRouteDistanceKm(pLon, pLat, dLon, dLat);
+    const authoritativeBaseFare = Math.max(0, Number(vehicle.baseFare || 0));
+    const authoritativePerKm = Math.max(0, Number(vehicle.pricePerKM || 0));
+    const authoritativeTotalFare = Math.max(
+      1,
+      Math.round(authoritativeBaseFare + distanceKm * authoritativePerKm),
     );
-
-    if (!driver || driver === null) {
-      return sendError(res, "Driver Not Found");
-    }
+    const authoritativeDriverMobile = String(driver.mobileNumber || "N/A");
 
     // 1. Check if user already has an active ongoing ride
     const userActiveBooking = await Booking.findOne({
@@ -211,21 +313,23 @@ export const createBooking = tryCatch(
       userId: req.user?._id,
       driverId: partnerId,
       vehicleId,
-      pickupAddress: pickup,
-      dropAddress: dropoff,
+      pickupAddress: pickup.trim(),
+      dropAddress: dropoff.trim(),
 
       pickupLocation: {
         type: "Point",
-        coordinates: pickupLocation,
+        coordinates: [pLon, pLat],
       },
 
       dropLocation: {
         type: "Point",
-        coordinates: dropLocation,
+        coordinates: [dLon, dLat],
       },
-      userMobileNumber,
-      driverMobileNumber,
-      fare: Number(baseFare),
+      distance: distanceKm,
+      userMobileNumber: String(userMobileNumber || ""),
+      driverMobileNumber: authoritativeDriverMobile,
+      fare: authoritativeBaseFare,
+      totalFare: authoritativeTotalFare,
       bookingStatus: "requested",
       ...(normalizedFamilyEmail ? { familyEmail: normalizedFamilyEmail } : {}),
     });
@@ -280,11 +384,15 @@ export const getBooking = tryCatch(async (req: AuthenticatedRequest, res) => {
   }
 
   const partnerId = req.user._id;
+  const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 100);
 
   const bookings = await Booking.find({
     driverId: partnerId,
     bookingStatus: "requested",
-  }).sort({ createdAt: -1 });
+  })
+    .sort({ createdAt: -1 })
+    .limit(limit)
+    .lean();
 
   return sendSuccess(res, "Booking fetch Successsfully", bookings);
 });
@@ -446,20 +554,46 @@ export const rejectBookingByPartner = tryCatch(
 
 export const createPaymentOrder = tryCatch(
   async (req: AuthenticatedRequest, res) => {
-    const { bookingId, totalFare } = req.body;
+    if (!req.user?._id) {
+      return sendError(res, "Please Login First", null, 401);
+    }
 
-    const booking = await Booking.findById(bookingId);
+    const { bookingId } = req.body;
+    if (typeof bookingId !== "string" || !mongoose.isValidObjectId(bookingId)) {
+      return sendError(res, "Valid bookingId is required", null, 400);
+    }
+
+    const booking = await Booking.findOne({
+      _id: bookingId,
+      userId: req.user._id,
+    });
 
     if (!booking) {
       return sendError(res, "Booking not found", null, 404);
     }
 
-    if (!totalFare) {
-      return sendError(res, "Total Amount not found", null, 401);
+    if (booking.bookingStatus !== "awaiting_payment") {
+      return sendError(
+        res,
+        `Payment cannot be created in ${booking.bookingStatus} state`,
+        null,
+        409,
+      );
+    }
+
+    if (booking.paymentDeadline && booking.paymentDeadline < new Date()) {
+      booking.bookingStatus = "expired";
+      await booking.save();
+      return sendError(res, "Payment session has expired", null, 410);
+    }
+
+    const authoritativeAmount = Number(booking.totalFare || booking.fare || 0);
+    if (!Number.isFinite(authoritativeAmount) || authoritativeAmount <= 0) {
+      return sendError(res, "Invalid booking fare", null, 400);
     }
 
     const order = await razorpay.orders.create({
-      amount: totalFare * 100, // paisa
+      amount: Math.round(authoritativeAmount * 100), // paisa
       currency: "INR",
       receipt: booking._id.toString(),
     });
@@ -467,8 +601,7 @@ export const createPaymentOrder = tryCatch(
     booking.paymentStatusForOnline = "pending";
     booking.paymentMethod = "online";
     booking.razorpayOrderId = order.id;
-    booking.bookingStatus = "awaiting_payment";
-    booking.totalFare = Number(totalFare);
+    booking.totalFare = authoritativeAmount;
     await booking.save();
 
     return sendSuccess(res, "Order created", {
@@ -480,13 +613,11 @@ export const createPaymentOrder = tryCatch(
   },
 );
 
-// Payment hone ke baad Razorpay automatically: handler(response) call karta h or es me digay ye teen value
-// razorpay_order_id ,razorpay_payment_id ,razorpay_signature Ye teenon values Razorpay generate karta hai.
-// Frontend nahi. hum bas Tum verify karte h hum generatedSignature banate h same razorpay_signature jesa
-// Backend signature verify karta hai Razorpay ke secret se hum same signature dobara generate karte ho.
-// Fir compare: generatedSignature === razorpay_signature Agar equal hai: Payment Genuine Agar nahi: Payment Fake
-//
-export const verifyPayment = tryCatch(async (req, res) => {
+export const verifyPayment = tryCatch(async (req: AuthenticatedRequest, res) => {
+  if (!req.user?._id) {
+    return sendError(res, "Please Login First", null, 401);
+  }
+
   const {
     bookingId,
     razorpay_order_id,
@@ -494,35 +625,74 @@ export const verifyPayment = tryCatch(async (req, res) => {
     razorpay_signature,
   } = req.body;
 
+  if (
+    typeof bookingId !== "string" ||
+    !mongoose.isValidObjectId(bookingId) ||
+    typeof razorpay_order_id !== "string" ||
+    typeof razorpay_payment_id !== "string" ||
+    typeof razorpay_signature !== "string"
+  ) {
+    return sendError(res, "Invalid payment verification payload", null, 400);
+  }
+
+  const keySecret = (process.env.RAZORPAY_KEY_SECRET || "").trim();
+  if (!keySecret) {
+    return sendError(res, "Payment configuration error", null, 500);
+  }
+
   const generatedSignature = crypto
-    .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET!)
-    .update(razorpay_order_id + "|" + razorpay_payment_id)
+    .createHmac("sha256", keySecret)
+    .update(`${razorpay_order_id}|${razorpay_payment_id}`)
     .digest("hex");
 
-  if (generatedSignature !== razorpay_signature) {
+  if (!timingSafeMatch(generatedSignature, razorpay_signature)) {
     return sendError(res, "Payment verification failed", null, 400);
   }
 
-  const booking = await Booking.findById(bookingId);
+  const existingBooking = await Booking.findOne({
+    _id: bookingId,
+    userId: req.user._id,
+  });
 
-  if (!booking) {
+  if (!existingBooking) {
     return sendError(res, "Booking not found", null, 404);
   }
 
-  const adminCommission = booking.totalFare! * 0.1;
-  const partnerAmount = booking.totalFare! - adminCommission;
+  if (existingBooking.razorpayOrderId !== razorpay_order_id) {
+    return sendError(res, "Order ID mismatch", null, 400);
+  }
 
-  booking.paymentStatusForOnline = "paid";
-  booking.razorpayPaymentId = razorpay_payment_id;
-  booking.bookingStatus = "confirmed";
-  booking.adminCommission = adminCommission;
-  booking.partnerAmount = partnerAmount;
-  booking.set({
-    paymentDeadline: null,
-    expireAt: null,
-  });
+  const authoritativeFare = Number(
+    existingBooking.totalFare || existingBooking.fare || 0,
+  );
+  const adminCommission = Math.round(authoritativeFare * 0.1);
+  const partnerAmount = authoritativeFare - adminCommission;
 
-  await booking.save();
+  const booking = await Booking.findOneAndUpdate(
+    {
+      _id: bookingId,
+      userId: req.user._id,
+      razorpayOrderId: razorpay_order_id,
+      bookingStatus: "awaiting_payment",
+    },
+    {
+      $set: {
+        paymentStatusForOnline: "paid",
+        razorpayPaymentId: razorpay_payment_id,
+        bookingStatus: "confirmed",
+        totalFare: authoritativeFare,
+        adminCommission,
+        partnerAmount,
+        paymentDeadline: null,
+        expireAt: null,
+      },
+    },
+    { new: true },
+  );
+
+  if (!booking) {
+    return sendError(res, "Booking already processed or expired", null, 409);
+  }
 
   try {
     await publishEvent("notify-partner", {
@@ -540,19 +710,26 @@ export const verifyPayment = tryCatch(async (req, res) => {
 });
 
 export const razorpayWebhook = tryCatch(async (req, res) => {
-  const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET || process.env.RAZORPAY_KEY_SECRET;
-  const signature = req.headers["x-razorpay-signature"] as string;
+  const webhookSecret = (
+    process.env.RAZORPAY_WEBHOOK_SECRET ||
+    process.env.RAZORPAY_KEY_SECRET ||
+    ""
+  ).trim();
+  const signatureHeader = req.headers["x-razorpay-signature"];
+  const signature = typeof signatureHeader === "string" ? signatureHeader : "";
+  const rawBodyBuf = (req as Request & { rawBody?: Buffer }).rawBody;
 
-  if (webhookSecret && signature) {
-    const rawBody = typeof req.body === "string" ? req.body : JSON.stringify(req.body);
-    const expectedSignature = crypto
-      .createHmac("sha256", webhookSecret)
-      .update(rawBody)
-      .digest("hex");
+  if (!webhookSecret || !signature || !rawBodyBuf) {
+    return res.status(400).json({ message: "Missing webhook signature or payload" });
+  }
 
-    if (signature !== expectedSignature) {
-      return res.status(400).json({ message: "Invalid webhook signature" });
-    }
+  const expectedSignature = crypto
+    .createHmac("sha256", webhookSecret)
+    .update(rawBodyBuf)
+    .digest("hex");
+
+  if (!timingSafeMatch(signature, expectedSignature)) {
+    return res.status(400).json({ message: "Invalid webhook signature" });
   }
 
   const event = req.body?.event;
@@ -561,25 +738,35 @@ export const razorpayWebhook = tryCatch(async (req, res) => {
     const payment = req.body.payload?.payment?.entity;
 
     if (payment?.order_id) {
-      const booking = await Booking.findOne({
+      const existing = await Booking.findOne({
         razorpayOrderId: payment.order_id,
+        bookingStatus: "awaiting_payment",
       });
 
-      if (booking) {
-        const totalFare = booking.totalFare || (payment.amount ? Number(payment.amount) / 100 : 0);
+      if (existing) {
+        const totalFare =
+          existing.totalFare ||
+          (payment.amount ? Number(payment.amount) / 100 : 0);
         const adminCommission = Math.round(totalFare * 0.1);
         const partnerAmount = totalFare - adminCommission;
 
-        booking.paymentStatusForOnline = "paid";
-        booking.razorpayPaymentId = payment.id;
-        booking.bookingStatus = "confirmed";
-        booking.set({
-          paymentDeadline: null,
-          expireAt: null,
-        });
-        booking.adminCommission = adminCommission;
-        booking.partnerAmount = partnerAmount;
-        await booking.save();
+        await Booking.findOneAndUpdate(
+          {
+            _id: existing._id,
+            bookingStatus: "awaiting_payment",
+          },
+          {
+            $set: {
+              paymentStatusForOnline: "paid",
+              razorpayPaymentId: payment.id,
+              bookingStatus: "confirmed",
+              paymentDeadline: null,
+              expireAt: null,
+              adminCommission,
+              partnerAmount,
+            },
+          },
+        );
       }
     }
   }
@@ -591,33 +778,71 @@ export const razorpayWebhook = tryCatch(async (req, res) => {
 
 export const createPaymentOrderForCOD = tryCatch(
   async (req: AuthenticatedRequest, res) => {
-    const { bookingId, totalFare } = req.body;
+    if (!req.user?._id) {
+      return sendError(res, "Please Login First", null, 401);
+    }
 
-    const booking = await Booking.findById(bookingId);
+    const { bookingId } = req.body;
+    if (typeof bookingId !== "string" || !mongoose.isValidObjectId(bookingId)) {
+      return sendError(res, "Valid bookingId is required", null, 400);
+    }
 
-    if (!booking) {
+    const existingBooking = await Booking.findOne({
+      _id: bookingId,
+      userId: req.user._id,
+    });
+
+    if (!existingBooking) {
       return sendError(res, "Booking not found", null, 404);
     }
 
-    if (!totalFare) {
-      return sendError(res, "Total Amount not found", null, 401);
+    if (existingBooking.bookingStatus !== "awaiting_payment") {
+      return sendError(
+        res,
+        `COD order cannot be created in ${existingBooking.bookingStatus} state`,
+        null,
+        409,
+      );
     }
 
-    const fareNumber = Number(totalFare);
+    if (
+      existingBooking.paymentDeadline &&
+      existingBooking.paymentDeadline < new Date()
+    ) {
+      existingBooking.bookingStatus = "expired";
+      await existingBooking.save();
+      return sendError(res, "Payment session has expired", null, 410);
+    }
+
+    const fareNumber = Number(
+      existingBooking.totalFare || existingBooking.fare || 0,
+    );
     const adminCommission = Math.round(fareNumber * 0.1);
     const partnerAmount = fareNumber - adminCommission;
 
-    booking.paymentMethod = "cod";
-    booking.bookingStatus = "confirmed";
-    booking.totalFare = fareNumber;
-    booking.adminCommission = adminCommission;
-    booking.partnerAmount = partnerAmount;
-    booking.set({
-      paymentDeadline: null,
-      expireAt: null,
-    });
+    const booking = await Booking.findOneAndUpdate(
+      {
+        _id: bookingId,
+        userId: req.user._id,
+        bookingStatus: "awaiting_payment",
+      },
+      {
+        $set: {
+          paymentMethod: "cod",
+          bookingStatus: "confirmed",
+          totalFare: fareNumber,
+          adminCommission,
+          partnerAmount,
+          paymentDeadline: null,
+          expireAt: null,
+        },
+      },
+      { new: true },
+    );
 
-    await booking.save();
+    if (!booking) {
+      return sendError(res, "Booking already processed or expired", null, 409);
+    }
 
     try {
       await publishEvent("notify-partner", {
@@ -643,16 +868,16 @@ export const getPartnerBookings = tryCatch(
       return sendError(res, "Please Login First", null, 401);
     }
 
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 100);
     const bookings = await Booking.find({
       driverId: req.user._id,
       bookingStatus: {
         $in: ["awaiting_payment", "confirmed"],
       },
-    }).sort({ createdAt: -1 });
-
-    if (!bookings) {
-      return sendError(res, "Booking not found", null, 404);
-    }
+    })
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .lean();
 
     return sendSuccess(res, "Partner bookings fetched successfully", bookings);
   },
@@ -843,28 +1068,34 @@ export const getPublicLiveTrack = tryCatch(async (req, res) => {
     booking.bookingStatus === "confirmed" ||
     booking.bookingStatus === "started";
 
-  const [passenger, driver] = await Promise.all([
-    serviceApi
-      .get<InternalUserSummary>(
-        `${process.env.AUTH_SERVICE_URL}/internal/user/${booking.userId}`,
-      )
-      .catch(() => null),
-    serviceApi
-      .get<InternalUserSummary>(
-        `${process.env.AUTH_SERVICE_URL}/internal/user/${booking.driverId}`,
-      )
-      .catch(() => null),
-  ]);
+  const [passenger, driver] = isActiveRide
+    ? await Promise.all([
+        serviceApi
+          .get<InternalUserSummary>(
+            `${process.env.AUTH_SERVICE_URL}/internal/user/${booking.userId}`,
+          )
+          .catch(() => null),
+        serviceApi
+          .get<InternalUserSummary>(
+            `${process.env.AUTH_SERVICE_URL}/internal/user/${booking.driverId}`,
+          )
+          .catch(() => null),
+      ])
+    : [null, null];
 
   return sendSuccess(res, "Live tracking data fetched", {
     booking: {
       _id: booking._id,
       bookingStatus: booking.bookingStatus,
-      pickupAddress: booking.pickupAddress,
-      dropAddress: booking.dropAddress,
-      pickupLocation: booking.pickupLocation,
-      dropLocation: booking.dropLocation,
-      driverMobileNumber: booking.driverMobileNumber,
+      ...(isActiveRide
+        ? {
+            pickupAddress: booking.pickupAddress,
+            dropAddress: booking.dropAddress,
+            pickupLocation: booking.pickupLocation,
+            dropLocation: booking.dropLocation,
+            driverMobileNumber: booking.driverMobileNumber,
+          }
+        : {}),
       createdAt: booking.createdAt,
       updatedAt: booking.updatedAt,
     },
@@ -874,7 +1105,7 @@ export const getPublicLiveTrack = tryCatch(async (req, res) => {
     },
     driver: {
       name: driver?.name || "NextRide Partner",
-      image: driver?.image || null,
+      image: isActiveRide ? driver?.image || null : null,
       location: isActiveRide ? driver?.location || null : null,
     },
   });
@@ -958,10 +1189,10 @@ export const generateDropOtp = tryCatch(
       return sendError(res, "Ride must be started first", null, 400);
     }
 
-    const otp = Math.floor(1000 + Math.random() * 9000).toString();
+    const otp = crypto.randomInt(1000, 10000).toString();
 
     booking.dropOtp = otp;
-
+    booking.dropOtpAttempts = 0;
     booking.dropOtpExpires = new Date(Date.now() + 10 * 60 * 1000);
 
     await booking.save();
@@ -987,11 +1218,14 @@ export const verifyDropOtpAndCompleteRide = tryCatch(
     }
 
     const { bookingId } = req.params;
+    const rawOtp = req.body?.otp;
 
-    const { otp } = req.body;
+    if (typeof bookingId !== "string" || !mongoose.isValidObjectId(bookingId)) {
+      return sendError(res, "Valid Booking id required", null, 400);
+    }
 
-    if (!bookingId) {
-      return sendError(res, "Booking id required", null, 401);
+    if (typeof rawOtp !== "string" || !/^\d{4}$/.test(rawOtp.trim())) {
+      return sendError(res, "Valid 4-digit OTP is required", null, 400);
     }
 
     const booking = await Booking.findOne({
@@ -1007,117 +1241,84 @@ export const verifyDropOtpAndCompleteRide = tryCatch(
       return sendError(res, "Ride is not active", null, 400);
     }
 
-    if (!booking.dropOtp || booking.dropOtp !== otp) {
-      return sendError(res, "Invalid OTP", null, 400);
+    if (!booking.dropOtp) {
+      return sendError(res, "Please generate drop OTP first", null, 400);
     }
 
     if (booking.dropOtpExpires && booking.dropOtpExpires < new Date()) {
       return sendError(res, "OTP expired", null, 400);
     }
 
-    const totalFare = booking.totalFare || 0;
-
-    const adminCommission = Math.round(totalFare * 0.1);
-
-    const partnerAmount = totalFare - adminCommission;
-
-    booking.bookingStatus = "completed";
-
-    booking.adminCommission = adminCommission;
-
-    booking.partnerAmount = partnerAmount;
-
-    booking.dropOtp = "";
-
-    booking.dropOtpExpires = null;
-
-    if (booking.paymentMethod === "cod") {
-      booking.paymentStatusForOnline = "paid";
+    if ((booking.dropOtpAttempts || 0) >= 5) {
+      booking.dropOtp = "";
+      booking.dropOtpExpires = null;
+      await booking.save();
+      return sendError(
+        res,
+        "Too many invalid OTP attempts. Please generate a new OTP.",
+        null,
+        429,
+      );
     }
 
-    await booking.save();
+    if (!timingSafeMatch(booking.dropOtp, rawOtp.trim())) {
+      await Booking.updateOne(
+        { _id: booking._id },
+        { $inc: { dropOtpAttempts: 1 } },
+      );
+      return sendError(res, "Invalid OTP", null, 400);
+    }
+
+    const totalFare = booking.totalFare || booking.fare || 0;
+    const adminCommission = Math.round(totalFare * 0.1);
+    const partnerAmount = totalFare - adminCommission;
+
+    const completedBooking = await Booking.findOneAndUpdate(
+      {
+        _id: booking._id,
+        driverId: req.user._id,
+        bookingStatus: "started",
+      },
+      {
+        $set: {
+          bookingStatus: "completed",
+          adminCommission,
+          partnerAmount,
+          dropOtp: "",
+          dropOtpExpires: null,
+          dropOtpAttempts: 0,
+          ...(booking.paymentMethod === "cod"
+            ? { paymentStatusForOnline: "paid" }
+            : {}),
+        },
+      },
+      { new: true },
+    );
+
+    if (!completedBooking) {
+      return sendError(res, "Ride already completed", null, 409);
+    }
 
     await publishEvent("notify-user-by-partner", {
       event: "NOTIFY_USER_RIDE_COMPLETED",
       payload: {
-        userId: booking.userId,
-        booking,
+        userId: completedBooking.userId,
+        booking: completedBooking,
       },
     });
 
-    return sendSuccess(res, "Ride completed successfully", booking);
+    return sendSuccess(res, "Ride completed successfully", completedBooking);
   },
 );
 
 export const completeRideByPartner = tryCatch(
-  async (req: AuthenticatedRequest, res) => {
-    if (!req.user?._id) {
-      return sendError(res, "Please Login First", null, 401);
-    }
-
-    const { bookingId } = req.params;
-    if (!bookingId) {
-      return sendError(res, "Booking id required", null, 401);
-    }
-
-    const booking = await Booking.findOne({
-      _id: bookingId,
-      driverId: req.user._id,
-    });
-
-    if (!booking) {
-      return sendError(res, "Booking not found", null, 404);
-    }
-
-    if (booking.bookingStatus !== "started") {
-      return sendError(
-        res,
-        `Ride is ${booking.bookingStatus}. Only started rides can be completed.`,
-      );
-    }
-
-    if (booking.dropOtp) {
-      return sendError(
-        res,
-        "Drop OTP verification is required to complete this ride. Please verify with passenger OTP.",
-        null,
-        400,
-      );
-    }
-
-    // Commission Calculation
-    const totalFare = booking.totalFare;
-
-    const adminCommission = Math.round(totalFare! * 0.1); // 10%
-
-    const partnerAmount = totalFare! - adminCommission;
-
-    booking.bookingStatus = "completed";
-
-    booking.adminCommission = adminCommission;
-
-    booking.partnerAmount = partnerAmount;
-
-    // COD ride completed
-    if (booking.paymentMethod === "cod") {
-      booking.paymentStatusForOnline = "paid";
-    }
-
-    await booking.save();
-
-    try {
-      await publishEvent("notify-user-by-partner", {
-        event: "NOTIFY_USER_RIDE_COMPLETED",
-        payload: {
-          userId: booking.userId,
-          booking,
-        },
-      });
-    } catch (error) {
-      console.log("Queue failed but API success", error);
-    }
-
-    return sendSuccess(res, "Ride completed successfully", booking);
+  async (_req: AuthenticatedRequest, res) => {
+    return sendError(
+      res,
+      "Drop OTP verification is required to complete this ride.",
+      null,
+      400,
+    );
   },
 );
 
@@ -1303,7 +1504,11 @@ export const getAdminDashboard = tryCatch(
     // PARTNER ANALYTICS
     // =====================================================
 
+    const ninetyDaysAgo = new Date();
+    ninetyDaysAgo.setDate(ninetyDaysAgo.getDate() - 90);
+
     const partnerStats = await Booking.aggregate([
+      { $match: { updatedAt: { $gte: ninetyDaysAgo } } },
       {
         $group: {
           _id: "$driverId",
@@ -1337,6 +1542,7 @@ export const getAdminDashboard = tryCatch(
           },
         },
       },
+      { $limit: 500 },
     ]);
 
     const partnersAnalytics = partnerStats.map((partner) => {

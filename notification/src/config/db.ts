@@ -1,10 +1,12 @@
 import mongoose from "mongoose";
 import dns from "node:dns";
 
-try {
-  dns.setServers(["8.8.8.8", "1.1.1.1", "8.8.4.4"]);
-} catch {
-  // Ignore
+if (process.platform === "win32" || process.env.FORCE_PUBLIC_DNS === "true") {
+  try {
+    dns.setServers(["8.8.8.8", "1.1.1.1", "8.8.4.4"]);
+  } catch {
+    // Ignore
+  }
 }
 
 export const connectDB = async () => {
@@ -17,7 +19,6 @@ export const connectDB = async () => {
     console.log("Notification DB Connected successfully");
   } catch (err: any) {
     console.error("Notification DB connection error:", err.message || err);
+    throw err;
   }
 };
-
-

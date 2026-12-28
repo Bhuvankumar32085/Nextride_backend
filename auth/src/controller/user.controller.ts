@@ -11,12 +11,74 @@ import { publishEvent } from "../config/rabbitmq.js";
 
 const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const ALLOWED_VEHICLE_TYPES = new Set([
+  "car",
+  "bike",
+  "loading",
+  "truck",
+  "auto",
+]);
+const ALLOWED_ROLES = new Set(["user", "partner", "admin"]);
+
+const sanitizeUser = (user: any) => {
+  if (!user) return user;
+  const obj = typeof user.toObject === "function" ? user.toObject() : { ...user };
+  delete obj.password;
+  return obj;
+};
+
+const sendVerificationOtpViaNotification = async (
+  email: string,
+  otp: string,
+  internalToken: string,
+) => {
+  const notifUrl = (process.env.NOTIFICATION_SERVICE_URL || "").trim();
+  if (!notifUrl) {
+    throw new Error("NOTIFICATION_SERVICE_URL is not configured");
+  }
+  const headers = {
+    Authorization: `Bearer ${internalToken}`,
+  };
+
+  await axios.post(
+    `${notifUrl}/api/v1/notification/create-otp`,
+    { otp },
+    { headers, timeout: 10000 },
+  );
+
+  await axios.post(
+    `${notifUrl}/api/v1/notification/send-message`,
+    {
+      email,
+      data: { otp },
+      notificationType: "OTP_VERIFICATION",
+    },
+    { headers, timeout: 10000 },
+  );
+};
+
 export const register = tryCatch(async (req, res) => {
-  let { name, email, password } = req.body;
-  if (!name || !email || !password) {
+  const rawName = req.body?.name;
+  const rawEmail = req.body?.email;
+  const password = req.body?.password;
+
+  if (
+    typeof rawName !== "string" ||
+    typeof rawEmail !== "string" ||
+    typeof password !== "string" ||
+    !rawName.trim() ||
+    !rawEmail.trim() ||
+    !password
+  ) {
     res
       .status(400)
       .json({ message: "Please provide name, email and password" });
+    return;
+  }
+
+  if (!EMAIL_REGEX.test(rawEmail.trim())) {
+    res.status(400).json({ message: "Please provide a valid email address" });
     return;
   }
 
@@ -26,8 +88,8 @@ export const register = tryCatch(async (req, res) => {
     return;
   }
 
-  name = name.trim().toLowerCase();
-  email = email.trim().toLowerCase();
+  const name = rawName.trim().toLowerCase();
+  const email = rawEmail.trim().toLowerCase();
 
   //   Check if user already exists
   const existingUser = await User.findOne({ email });
@@ -35,66 +97,37 @@ export const register = tryCatch(async (req, res) => {
   if (existingUser && existingUser.isVerifiedEmail) {
     res.status(400).json({ message: "User already exists with this email" });
     return;
-  } else {
-    // if user exists but email is not verified then we can update the user with new name and password and send verification email again
-    if (existingUser) {
-      const hashedPassword = await bcrypt.hash(password, 10);
-      existingUser.name = name;
-      existingUser.password = hashedPassword;
-      await existingUser.save();
+  } else if (existingUser) {
+    const hashedPassword = await bcrypt.hash(password, 10);
+    existingUser.name = name;
+    existingUser.password = hashedPassword;
+    await existingUser.save();
 
-      // return updates user
-      const token = jwt.sign(
-        {
-          user: {
-            name: existingUser.name,
-            email: existingUser.email,
-            _id: existingUser._id,
-            role: existingUser.role,
-          },
-        },
-        process.env.JWT_SECRET as string,
-        {
-          expiresIn: "7d",
-        },
-      );
-
-      const otp = otpCreate();
-      // send otp to notification service
-      const response = await axios.post(
-        `${process.env.NOTIFICATION_SERVICE_URL}/api/v1/notification/create-otp`,
-        {
-          otp,
-        },
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-        },
-      );
-
-      // afyer create send otp in email
-      await axios.post(
-        `${process.env.NOTIFICATION_SERVICE_URL}/api/v1/notification/send-message`,
-        {
+    const shortInternalToken = jwt.sign(
+      {
+        user: {
+          name: existingUser.name,
           email: existingUser.email,
-          data: { otp },
-          notificationType: "OTP_VERIFICATION",
+          _id: existingUser._id,
+          role: existingUser.role,
         },
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-        },
-      );
+      },
+      process.env.JWT_SECRET as string,
+      { expiresIn: "5m" },
+    );
 
-      return res.status(201).json({
-        message:
-          "User registered successfully but email is not verified, please verify your email",
-        user: existingUser,
-        token,
-      });
-    }
+    const otp = otpCreate();
+    await sendVerificationOtpViaNotification(
+      existingUser.email,
+      otp,
+      shortInternalToken,
+    );
+
+    return res.status(201).json({
+      message:
+        "User registered successfully but email is not verified, please verify your email",
+      user: sanitizeUser(existingUser),
+    });
   }
 
   //  hased password
@@ -110,7 +143,7 @@ export const register = tryCatch(async (req, res) => {
   });
   await newUser.save();
 
-  const token = jwt.sign(
+  const shortInternalToken = jwt.sign(
     {
       user: {
         name: newUser.name,
@@ -120,51 +153,29 @@ export const register = tryCatch(async (req, res) => {
       },
     },
     process.env.JWT_SECRET as string,
-    {
-      expiresIn: "7d",
-    },
+    { expiresIn: "5m" },
   );
 
-  // after some time we implement email verification and then we can send verification email to user and then we can activate the account after verification
   const otp = otpCreate();
-  // send otp to notification service
-  const response = await axios.post(
-    `${process.env.NOTIFICATION_SERVICE_URL}/api/v1/notification/create-otp`,
-    {
-      otp,
-    },
-    {
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-    },
-  );
-
-  // afyer create send otp in email
-  await axios.post(
-    `${process.env.NOTIFICATION_SERVICE_URL}/api/v1/notification/send-message`,
-    {
-      email: newUser.email,
-      data: { otp },
-      notificationType: "OTP_VERIFICATION",
-    },
-    {
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-    },
+  await sendVerificationOtpViaNotification(
+    newUser.email,
+    otp,
+    shortInternalToken,
   );
 
   res.status(201).json({
     message:
       "User registered successfully but email is not verified, please verify your email",
-    user: newUser,
-    token,
+    user: sanitizeUser(newUser),
   });
 });
 
 export const googleLogin = tryCatch(async (req, res) => {
   const { token } = req.body;
+
+  if (typeof token !== "string" || !token.trim()) {
+    return res.status(400).json({ message: "Google token is required" });
+  }
 
   //  Verify Google Token
   const ticket = await client.verifyIdToken({
@@ -174,8 +185,8 @@ export const googleLogin = tryCatch(async (req, res) => {
 
   const payload = ticket.getPayload();
 
-  if (!payload) {
-    return res.status(400).json({ message: "Invalid Google token" });
+  if (!payload || !payload.email_verified) {
+    return res.status(400).json({ message: "Invalid or unverified Google token" });
   }
 
   const { email, name, picture, sub } = payload;
@@ -184,22 +195,30 @@ export const googleLogin = tryCatch(async (req, res) => {
     return res.status(400).json({ message: "Email not found" });
   }
 
+  const normalizedEmail = email.trim().toLowerCase();
   const userName = name || "User";
 
-  let user = await User.findOne({ email });
+  let user = await User.findOne({ email: normalizedEmail });
   let message = "Login Successfully";
 
   if (!user) {
     user = await User.create({
       name: userName,
-      email,
+      email: normalizedEmail,
       googleId: sub,
       isVerifiedEmail: true,
       image: picture || "",
       role: "user",
     });
     message = "Account Created Successfully";
+  } else if (!user.isVerifiedEmail || !user.googleId) {
+    user.isVerifiedEmail = true;
+    if (!user.googleId && sub) {
+      user.googleId = sub;
+    }
+    await user.save();
   }
+
   //  Generate YOUR JWT
   const appToken = jwt.sign(
     {
@@ -217,41 +236,48 @@ export const googleLogin = tryCatch(async (req, res) => {
 
   res.cookie("token", appToken, {
     httpOnly: true,
-    secure: true,
-    sameSite: "none",
+    secure: process.env.NODE_ENV === "production",
+    sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
     maxAge: 7 * 24 * 60 * 60 * 1000,
   });
 
   res.json({
     token: appToken,
-    user,
+    user: sanitizeUser(user),
     message,
   });
 });
 
 export const login = tryCatch(async (req, res) => {
-  let { email, password } = req.body;
-  if (!email || !password) {
+  const rawEmail = req.body?.email;
+  const password = req.body?.password;
+
+  if (
+    typeof rawEmail !== "string" ||
+    typeof password !== "string" ||
+    !rawEmail.trim() ||
+    !password
+  ) {
     res.status(400).json({ message: "Please provide email and password" });
     return;
   }
 
-  email = email.trim().toLowerCase();
+  const email = rawEmail.trim().toLowerCase();
 
-  const user = await User.findOne({ email });
+  const user = await User.findOne({ email }).select("+password");
   if (!user || !user.password) {
     res.status(400).json({ message: "Invalid email or password" });
-    return;
-  }
-
-  if (!user.isVerifiedEmail) {
-    res.status(400).json({ message: "Please verify your email before login" });
     return;
   }
 
   const isMatch = await bcrypt.compare(password, user.password);
   if (!isMatch) {
     res.status(400).json({ message: "Invalid email or password" });
+    return;
+  }
+
+  if (!user.isVerifiedEmail) {
+    res.status(400).json({ message: "Please verify your email before login" });
     return;
   }
 
@@ -270,23 +296,24 @@ export const login = tryCatch(async (req, res) => {
 
   res.cookie("token", token, {
     httpOnly: true,
-    secure: true,
-    sameSite: "none",
+    secure: process.env.NODE_ENV === "production",
+    sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
     maxAge: 7 * 24 * 60 * 60 * 1000,
   });
 
   res.json({
     token,
-    user,
+    user: sanitizeUser(user),
     message: "Login Successfully",
   });
 });
 
 export const verifyEmailAfterOtpIsValid = tryCatch(async (req, res) => {
-  const { email } = req.body;
-  if (!email) {
+  const rawEmail = req.body?.email;
+  if (typeof rawEmail !== "string" || !rawEmail.trim()) {
     return res.status(400).json({ message: "Email is required" });
   }
+  const email = rawEmail.trim().toLowerCase();
   const user = await User.findOne({ email });
   if (!user) {
     return res.status(404).json({ message: "User not found" });
@@ -299,11 +326,11 @@ export const verifyEmailAfterOtpIsValid = tryCatch(async (req, res) => {
 export const getCurrentUser = tryCatch(async (req, res) => {
   const token = req.headers.authorization?.split(" ")[1];
 
-  if (!token || token == undefined || token === "null") {
+  if (!token || token === "null" || token === "undefined") {
     res.clearCookie("token", {
       httpOnly: true,
-      secure: true,
-      sameSite: "none",
+      secure: process.env.NODE_ENV === "production",
+      sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
     });
     return res.status(401).json({ message: "Unauthorized: No token" });
   }
@@ -311,10 +338,9 @@ export const getCurrentUser = tryCatch(async (req, res) => {
   let decodedToken: JwtPayload;
 
   try {
-    decodedToken = jwt.verify(
-      token,
-      process.env.JWT_SECRET as string,
-    ) as JwtPayload;
+    decodedToken = jwt.verify(token, process.env.JWT_SECRET as string, {
+      algorithms: ["HS256"],
+    }) as JwtPayload;
   } catch (error: any) {
     if (error.name === "TokenExpiredError") {
       return res.status(401).json({ message: "Token expired" });
@@ -342,53 +368,40 @@ export const getCurrentUser = tryCatch(async (req, res) => {
 export const logout = tryCatch(async (req, res) => {
   res.clearCookie("token", {
     httpOnly: true,
-    secure: true,
-    sameSite: "none",
+    secure: process.env.NODE_ENV === "production",
+    sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
   });
 
   return res.json({ message: "Logged out successfully" });
 });
 
 export const findTotalPartner = tryCatch(async (req, res) => {
-  const secret = req.headers["x-service-secret"];
+  const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 100);
+  const page = Math.max(Number(req.query.page) || 1, 1);
 
-  if (secret !== process.env.COMMUNICATION_SECRET) {
-    return res.status(401).json({
-      message: "Unauthorized service communication",
-    });
-  }
-
-  const totalPartners = await User.countDocuments({
-    role: "partner",
-  });
-
-  // approved partners
-  const approvedPartners = await User.countDocuments({
-    role: "partner",
-    partnerStatus: "approved",
-  });
-
-  // pending partners
-  const pendingPartners = await User.countDocuments({
-    role: "partner",
-    partnerStatus: "pending",
-  });
-
-  // rejected partners
-  const rejectedPartners = await User.countDocuments({
-    role: "partner",
-    partnerStatus: "rejected",
-  });
-
-  const reviewPartners = await User.find({
-    role: "partner",
-    partnerOnboardingSteps: 3,
-    // partnerStatus: "pending",
-  })
-    .select(
-      "name email mobileNumber image partnerStatus partnerOnboardingSteps createdAt",
-    )
-    .sort({ createdAt: -1 });
+  const [
+    totalPartners,
+    approvedPartners,
+    pendingPartners,
+    rejectedPartners,
+    reviewPartners,
+  ] = await Promise.all([
+    User.countDocuments({ role: "partner" }),
+    User.countDocuments({ role: "partner", partnerStatus: "approved" }),
+    User.countDocuments({ role: "partner", partnerStatus: "pending" }),
+    User.countDocuments({ role: "partner", partnerStatus: "rejected" }),
+    User.find({
+      role: "partner",
+      partnerOnboardingSteps: 3,
+    })
+      .select(
+        "name email mobileNumber image partnerStatus partnerOnboardingSteps createdAt",
+      )
+      .sort({ createdAt: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit)
+      .lean(),
+  ]);
 
   return res.status(200).json({
     success: true,
@@ -404,18 +417,16 @@ export const findTotalPartner = tryCatch(async (req, res) => {
 });
 
 export const getUserDetailsForAdmin = tryCatch(async (req, res) => {
-  const secret = req.headers["x-service-secret"];
+  const userId = String(req.params.userId || "");
 
-  if (secret !== process.env.COMMUNICATION_SECRET) {
-    return res.status(401).json({
+  if (!mongoose.isValidObjectId(userId)) {
+    return res.status(400).json({
       success: false,
-      message: "Unauthorized service communication",
+      message: "Invalid user ID",
     });
   }
 
-  const { userId } = req.params;
-
-  const user = await User.findById(userId);
+  const user = await User.findById(userId).select("-password").lean();
 
   if (!user) {
     return res.status(404).json({
@@ -443,13 +454,13 @@ export const partnerReview = tryCatch(
       });
     }
 
-    const { partnerId } = req.params;
+    const partnerId = String(req.params.partnerId || "");
     const { action, reason } = req.body;
 
-    if (!partnerId) {
+    if (!mongoose.isValidObjectId(partnerId)) {
       return res.status(400).json({
         success: false,
-        message: "Partner ID required",
+        message: "Valid Partner ID required",
         data: null,
       });
     }
@@ -462,7 +473,7 @@ export const partnerReview = tryCatch(
       });
     }
 
-    const partner = await User.findById(partnerId);
+    const partner = await User.findById(partnerId).select("-password");
 
     if (!partner || partner.role !== "partner") {
       return res.status(404).json({
@@ -488,7 +499,10 @@ export const partnerReview = tryCatch(
         console.log("Queue failed but API success", error);
       }
     } else {
-      partner.rejectedReason = reason || "No reason provided";
+      partner.rejectedReason =
+        typeof reason === "string" && reason.trim()
+          ? reason.trim()
+          : "No reason provided";
     }
 
     await partner.save();
@@ -497,7 +511,7 @@ export const partnerReview = tryCatch(
       success: true,
       message: `Partner ${action}d successfully`,
       data: {
-        partner,
+        partner: sanitizeUser(partner),
       },
     });
   },
@@ -514,12 +528,20 @@ export const getPendingVideoKycPartners = tryCatch(
       });
     }
 
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 100);
+    const page = Math.max(Number(req.query.page) || 1, 1);
+
     const partners = await User.find({
       role: "partner",
       partnerStatus: "pending",
       partnerOnboardingSteps: 4,
       videoKycStatus: { $in: ["pending", "in_progress"] },
-    }).select("-password");
+    })
+      .select("-password")
+      .sort({ updatedAt: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit)
+      .lean();
 
     return res.status(200).json({
       success: true,
@@ -544,15 +566,15 @@ export const startVideoKyc = tryCatch(
 
     const { partnerId } = req.body;
 
-    if (!partnerId) {
+    if (typeof partnerId !== "string" || !mongoose.isValidObjectId(partnerId)) {
       return res.status(400).json({
         success: false,
-        message: "Partner ID required",
+        message: "Valid Partner ID required",
         data: null,
       });
     }
 
-    const partner = await User.findById(partnerId);
+    const partner = await User.findById(partnerId).select("-password");
 
     if (!partner || partner.role !== "partner") {
       return res.status(404).json({
@@ -615,6 +637,14 @@ export const handleVideoKycResult = tryCatch(
 
     const { roomId, status, rejectionReason } = req.body;
 
+    if (typeof roomId !== "string" || !roomId.trim()) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid Room ID is required",
+        data: null,
+      });
+    }
+
     // check status must be either approved or rejected
     if (!["approved", "rejected"].includes(status)) {
       return res.status(400).json({
@@ -625,7 +655,10 @@ export const handleVideoKycResult = tryCatch(
     }
 
     // check if status is rejected then rejection reason must be provided
-    if (status === "rejected" && !rejectionReason) {
+    if (
+      status === "rejected" &&
+      (typeof rejectionReason !== "string" || !rejectionReason.trim())
+    ) {
       return res.status(400).json({
         success: false,
         message: "Rejection reason is required when status is rejected",
@@ -633,20 +666,25 @@ export const handleVideoKycResult = tryCatch(
       });
     }
 
-    if (!roomId || !status) {
-      return res.status(400).json({
-        success: false,
-        message: "Room ID and status are required",
-        data: null,
-      });
-    }
-
-    const partner = await User.findOne({ videoKycRoomId: roomId });
+    const partner = await User.findOne({ videoKycRoomId: roomId.trim() }).select(
+      "-password",
+    );
 
     if (!partner || partner.role !== "partner") {
       return res.status(404).json({
         success: false,
         message: "Partner not found for the given room ID",
+        data: null,
+      });
+    }
+
+    if (
+      partner.videoKycStatus !== "in_progress" &&
+      partner.videoKycStatus !== "pending"
+    ) {
+      return res.status(409).json({
+        success: false,
+        message: `Video KYC is already ${partner.videoKycStatus}`,
         data: null,
       });
     }
@@ -756,19 +794,14 @@ export const handlePartnerVideoKysReApply = tryCatch(
   },
 );
 
-export const checkPartnerOnboardingStatusIS6 = tryCatch(async (req, res) => {
-  if (req.header("x-service-secret") !== process.env.COMMUNICATION_SECRET) {
-    return res.status(401).json({
-      success: false,
-      message: "Unauthorized service communication",
-      data: null,
-    });
-  }
-
+export const checkPartnerOnboardingStatusIS6 = tryCatch(async (_req, res) => {
   const partnerIds = await User.find({
     role: "partner",
     partnerOnboardingSteps: 6,
-  }).select("_id");
+  })
+    .select("_id")
+    .limit(200)
+    .lean();
 
   return res.status(200).json({
     success: true,
@@ -785,7 +818,13 @@ export const getPartnerWithIn5_Km = tryCatch(async (req, res) => {
   const latNum = Number(pickupLat);
   const lonNum = Number(pickupLon);
 
-  if (pickupLat === undefined || pickupLon === undefined || isNaN(latNum) || isNaN(lonNum) || (latNum === 0 && lonNum === 0)) {
+  if (
+    pickupLat === undefined ||
+    pickupLon === undefined ||
+    !Number.isFinite(latNum) ||
+    !Number.isFinite(lonNum) ||
+    (latNum === 0 && lonNum === 0)
+  ) {
     return res.status(400).json({
       success: false,
       message: "Valid pickupLat and pickupLon coordinates are required",
@@ -793,10 +832,13 @@ export const getPartnerWithIn5_Km = tryCatch(async (req, res) => {
     });
   }
 
-  if (!vehicleType) {
+  if (
+    typeof vehicleType !== "string" ||
+    !ALLOWED_VEHICLE_TYPES.has(vehicleType)
+  ) {
     return res.status(400).json({
       success: false,
-      message: "Vehicle Type is required",
+      message: "Valid Vehicle Type is required",
       data: [],
     });
   }
@@ -810,6 +852,13 @@ export const getPartnerWithIn5_Km = tryCatch(async (req, res) => {
       {
         vehicleType,
       },
+      {
+        headers: {
+          "x-service-secret": process.env.COMMUNICATION_SECRET || "",
+          communication_secret: process.env.COMMUNICATION_SECRET || "",
+        },
+        timeout: 8000,
+      },
     );
 
     ownerIds = data.ownerIds || [];
@@ -817,7 +866,7 @@ export const getPartnerWithIn5_Km = tryCatch(async (req, res) => {
   } catch (error) {
     console.log("Error fetching vehicles from Ride service:", error);
 
-    return res.status(500).json({
+    return res.status(502).json({
       success: false,
       message: "Unable to fetch vehicles from Ride service",
       data: [],
@@ -833,7 +882,23 @@ export const getPartnerWithIn5_Km = tryCatch(async (req, res) => {
     });
   }
 
-  const radiusInMeters = Number(maxDistance) || 15000; // default 15 KM radius
+  const parsedDistance = Number(maxDistance);
+  const radiusInMeters = Number.isFinite(parsedDistance)
+    ? Math.min(Math.max(parsedDistance, 1000), 50000)
+    : 15000;
+
+  const validOwnerObjectIds = ownerIds
+    .filter((id) => mongoose.isValidObjectId(id))
+    .map((id) => new mongoose.Types.ObjectId(id));
+
+  if (validOwnerObjectIds.length === 0) {
+    return res.status(200).json({
+      success: true,
+      message: "No approved partners found",
+      totalPartners: 0,
+      data: [],
+    });
+  }
 
   const nearbyPartners = await User.aggregate([
     {
@@ -851,23 +916,33 @@ export const getPartnerWithIn5_Km = tryCatch(async (req, res) => {
       $match: {
         role: "partner",
         _id: {
-          $in: ownerIds.map((id) => new mongoose.Types.ObjectId(id)),
+          $in: validOwnerObjectIds,
         },
       },
     },
+    { $limit: 50 },
     {
       $project: {
-        password: 0,
+        _id: 1,
+        name: 1,
+        image: 1,
+        isOnline: 1,
+        location: 1,
+        distance: 1,
       },
     },
   ]);
 
+  const vehicleByOwner = new Map<string, any>();
+  for (const v of vehicles) {
+    if (v?.owner) {
+      vehicleByOwner.set(v.owner.toString(), v);
+    }
+  }
+
   const finalResult = nearbyPartners
     .map((partner) => {
-      const vehicle = vehicles.find(
-        (v) => v.owner.toString() === partner._id.toString(),
-      );
-
+      const vehicle = vehicleByOwner.get(partner._id.toString());
       if (!vehicle) return null;
 
       return {
@@ -886,22 +961,26 @@ export const getPartnerWithIn5_Km = tryCatch(async (req, res) => {
 });
 
 export const getFinderById = tryCatch(async (req, res) => {
-  const finderId = req.params.finderId as string;
+  const finderId = String(req.params.finderId || "");
+  const finderRole = String(req.params.finderRole || "");
 
-  const finderRole = req.params.finderRole as "user" | "partner" | "admin";
-
-  if (!finderId || !finderRole) {
+  if (
+    !mongoose.isValidObjectId(finderId) ||
+    !ALLOWED_ROLES.has(finderRole)
+  ) {
     return res.status(400).json({
       success: false,
-      message: "finderId and finderRole are required",
+      message: "Valid finderId and finderRole are required",
       data: null,
     });
   }
 
   const finder = await User.findOne({
     _id: finderId,
-    role: finderRole,
-  }).lean();
+    role: finderRole as "user" | "partner" | "admin",
+  })
+    .select("-password")
+    .lean();
 
   if (!finder) {
     return res.status(404).json({
@@ -930,7 +1009,7 @@ export const addmobileNumber = tryCatch(
 
     const { mobileNumber } = req.body;
 
-    if (!mobileNumber) {
+    if (typeof mobileNumber !== "string" || !mobileNumber.trim()) {
       return res.status(400).json({
         success: false,
         message: "Mobile Number is required",
@@ -938,7 +1017,7 @@ export const addmobileNumber = tryCatch(
       });
     }
 
-    if (!/^[6-9]\d{9}$/.test(mobileNumber)) {
+    if (!/^[6-9]\d{9}$/.test(mobileNumber.trim())) {
       return res.status(400).json({
         success: false,
         message: "Please enter a valid mobile number",
@@ -949,12 +1028,12 @@ export const addmobileNumber = tryCatch(
     const user = await User.findByIdAndUpdate(
       req.user._id,
       {
-        mobileNumber,
+        mobileNumber: mobileNumber.trim(),
       },
       {
         new: true,
       },
-    );
+    ).select("-password");
 
     return res.status(200).json({
       success: true,
@@ -1000,16 +1079,16 @@ export const addFamilyEmail = tryCatch(
 );
 
 export const getUserByIdInternal = tryCatch(async (req, res) => {
-  const { userId } = req.params;
+  const userId = String(req.params.userId || "");
 
-  if (!userId) {
-    return res.status(401).json({
+  if (!mongoose.isValidObjectId(userId)) {
+    return res.status(400).json({
       success: false,
-      message: "userId Are required",
+      message: "Valid userId is required",
     });
   }
 
-  const user = await User.findById(userId);
+  const user = await User.findById(userId).select("-password").lean();
 
   if (!user) {
     return res.status(404).json({

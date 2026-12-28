@@ -43,7 +43,7 @@ const vehicleSchema = new mongoose.Schema<IVehicle>(
       public_id: { type: String },
       url: { type: String },
     },
-    baseFare: { type: Number },
+    baseFare: { type: Number, default: 0, min: 0 },
     pricePerKM: { type: Number, default: 0, min: 0 },
     waitingCharge: { type: Number, default: 0, min: 0 },
     status: {

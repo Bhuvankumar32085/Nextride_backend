@@ -39,7 +39,7 @@ const userSchema = new mongoose.Schema<IUser>(
     mobileNumber: { type: String },
     familyEmail: { type: String, trim: true, lowercase: true },
     image: { type: String },
-    password: { type: String },
+    password: { type: String, select: false },
     partnerStatus: {
       type: String,
       enum: ["pending", "approved", "rejected"],
@@ -75,6 +75,8 @@ const userSchema = new mongoose.Schema<IUser>(
 
 userSchema.index({ location: "2dsphere" });
 userSchema.index({ role: 1, partnerStatus: 1, partnerOnboardingSteps: 1 });
+userSchema.index({ role: 1, videoKycStatus: 1 });
+userSchema.index({ videoKycRoomId: 1 }, { sparse: true });
 
 const User = mongoose.model<IUser>("User", userSchema);
 

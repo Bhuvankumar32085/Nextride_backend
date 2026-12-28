@@ -41,13 +41,7 @@ router.get(
 router.post("/create-payment-online-order", isAuth, createPaymentOrder);
 router.post("/create-payment-cod-order", isAuth, createPaymentOrderForCOD);
 router.post("/verify-payment", isAuth, verifyPayment);
-router.post(
-  "/razorpay/webhook",
-  express.raw({
-    type: "application/json",
-  }),
-  razorpayWebhook,
-);
+router.post("/razorpay/webhook", razorpayWebhook);
 router.get("/partner/bookings", isAuth, getPartnerBookings);
 router.get("/partner/active-ride", isAuth, getPartnerActiveRide);
 router.get(

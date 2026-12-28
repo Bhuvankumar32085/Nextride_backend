@@ -18,8 +18,14 @@ export const isAuth = async (
   next: NextFunction,
 ): Promise<void> => {
   try {
+    const secret = process.env.JWT_SECRET;
+    if (!secret) {
+      res.status(500).json({ message: "Server configuration error" });
+      return;
+    }
+
     const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader?.startsWith("Bearer ")) {
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
       res.status(401).json({
         message: "Please Login - Header missing",
       });
@@ -32,12 +38,11 @@ export const isAuth = async (
       });
       return;
     }
-    const decodeToken = jwt.verify(
-      token,
-      process.env.JWT_SECRET as string,
-    ) as JwtPayload;
+    const decodeToken = jwt.verify(token, secret, {
+      algorithms: ["HS256"],
+    }) as JwtPayload;
 
-    if (!decodeToken || !decodeToken.user) {
+    if (!decodeToken?.user?._id) {
       res.status(401).json({
         message: "Invalid Token",
       });
@@ -45,9 +50,9 @@ export const isAuth = async (
     }
     req.user = decodeToken.user;
     next();
-  } catch (error) {
-    res.status(500).json({
-      message: "Please Login",
+  } catch {
+    res.status(401).json({
+      message: "Invalid or expired token",
     });
   }
 };

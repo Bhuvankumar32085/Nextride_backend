@@ -1,11 +1,12 @@
 import mongoose from "mongoose";
 import dns from "node:dns";
 
-// Fix Windows / ISP DNS resolution issues with MongoDB Atlas SRV records
-try {
-  dns.setServers(["8.8.8.8", "1.1.1.1", "8.8.4.4"]);
-} catch {
-  // Ignore if custom DNS cannot be set
+if (process.platform === "win32" || process.env.FORCE_PUBLIC_DNS === "true") {
+  try {
+    dns.setServers(["8.8.8.8", "1.1.1.1", "8.8.4.4"]);
+  } catch {
+    // Ignore if custom DNS cannot be set
+  }
 }
 
 export const connectDB = async () => {
@@ -18,7 +19,6 @@ export const connectDB = async () => {
     console.log("Auth DB Connected successfully");
   } catch (err: any) {
     console.error("Auth DB connection error:", err.message || err);
+    throw err;
   }
 };
-
-

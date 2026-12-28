@@ -12,8 +12,13 @@ import {
   handleApproveConfirmationForFinalReview,
   handleRejectConfirmationForFinalReview,
   findPartnerByVehicleType,
+  getVehicleByIdInternal,
 } from "../controller/ride.controller.js";
-import { isAuth } from "../middlewares/isAuth.js";
+import {
+  isAuth,
+  requireRole,
+  verifyInternalCommunication,
+} from "../middlewares/isAuth.js";
 import upload from "../middlewares/muilter.js";
 
 const router = express.Router();
@@ -34,20 +39,42 @@ router.post("/add-bank-details", isAuth, addBankDetails);
 router.post(
   "/admin/approve-vehicle/:vehicleId",
   isAuth,
+  requireRole("admin"),
   handleApproveConfirmationForFinalReview,
 );
 router.post(
   "/admin/reject-vehicle/:vehicleId",
   isAuth,
+  requireRole("admin"),
   handleRejectConfirmationForFinalReview,
 );
 router.get("/bank-details", isAuth, getBankDetails);
-router.get("/admin-deshboard--details", isAuth, getAdminDetails);
-router.get("/admin/pending-vehicles", isAuth, getPendiingVehicleForAdmin);
-router.post("/get-vehicle-by-vehicle-type", findPartnerByVehicleType);
+router.get(
+  "/admin-deshboard--details",
+  isAuth,
+  requireRole("admin"),
+  getAdminDetails,
+);
+router.get(
+  "/admin/pending-vehicles",
+  isAuth,
+  requireRole("admin"),
+  getPendiingVehicleForAdmin,
+);
+router.post(
+  "/get-vehicle-by-vehicle-type",
+  verifyInternalCommunication,
+  findPartnerByVehicleType,
+);
+router.get(
+  "/internal/vehicle/:vehicleId",
+  verifyInternalCommunication,
+  getVehicleByIdInternal,
+);
 router.get(
   "/admin/partner-full-details/:userId",
   isAuth,
+  requireRole("admin"),
   getPartnerFullDetails,
 );
 router.post(

@@ -5,6 +5,7 @@ export const videoKycStarted = async () => {
   const channel = await connectRabbitMQ();
   const queue = "video-kyc-started";
   await channel.assertQueue(queue, { durable: true });
+  await channel.prefetch(10);
 
   console.log("📥 Video KYC service listening...");
 
@@ -35,6 +36,7 @@ export const videoKycResult = async () => {
   const channel = await connectRabbitMQ();
   const queue = "video-kyc-result";
   await channel.assertQueue(queue, { durable: true });
+  await channel.prefetch(10);
 
   console.log("📥 Video KYC service listening...");
 
@@ -65,6 +67,7 @@ export const videoKycResultForAdmin = async () => {
   const channel = await connectRabbitMQ();
   const queue = "video-kyc-result-admin";
   await channel.assertQueue(queue, { durable: true });
+  await channel.prefetch(10);
 
   console.log("📥 Video KYC service listening...");
 
@@ -94,6 +97,7 @@ export const videoKysReApply = async () => {
   const channel = await connectRabbitMQ();
   const queue = "video-kyc-reapply";
   await channel.assertQueue(queue, { durable: true });
+  await channel.prefetch(10);
 
   console.log("📥 Video KYC service listening...");
 
@@ -122,6 +126,7 @@ export const finalReviewRejectionOrApproval = async () => {
   const channel = await connectRabbitMQ();
   const queue = "video-kyc-final-review";
   await channel.assertQueue(queue, { durable: true });
+  await channel.prefetch(10);
 
   console.log("📥 Video KYC service listening...");
 

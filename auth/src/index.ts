@@ -1,6 +1,7 @@
-import express from "express";
+import express, { NextFunction, Request, Response } from "express";
 import dotenv from "dotenv";
 import cors from "cors";
+import mongoose from "mongoose";
 import userRoutes from "./route/user.route.js";
 import { connectDB } from "./config/db.js";
 import {
@@ -16,17 +17,42 @@ import cookieParser from "cookie-parser";
 
 dotenv.config();
 
+if (!process.env.JWT_SECRET) {
+  throw new Error("JWT_SECRET environment variable is required in Auth service");
+}
+
 const app = express();
 const PORT = process.env.PORT || 5000;
+const allowedOrigin = (process.env.FRONTEND_URL || "").trim();
+
 app.use(
   cors({
-    origin: process.env.FRONTEND_URL, // frontend URL FRONTEND_URL
+    origin: allowedOrigin || false,
     credentials: true,
   }),
 );
 app.use(cookieParser());
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: "1mb" }));
+app.use(express.urlencoded({ extended: true, limit: "1mb" }));
+
+app.get("/health", (_req, res) => {
+  const dbReady = mongoose.connection.readyState === 1;
+  res.status(dbReady ? 200 : 503).json({
+    success: dbReady,
+    service: "auth",
+    dbReady,
+  });
+});
+
+app.use("/api/v1/user", userRoutes);
+
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error("Unhandled Auth service error:", err);
+  res.status(500).json({
+    success: false,
+    message: "Internal server error",
+  });
+});
 
 const initConsumers = async () => {
   try {
@@ -45,19 +71,26 @@ const initConsumers = async () => {
   }
 };
 
-initConsumers();
-
-app.use("/api/v1/user", userRoutes);
-
-connectDB()
-  .then(() => {
-    app.listen(PORT, () => {
+const startServer = async () => {
+  try {
+    await connectDB();
+    await initConsumers();
+    const server = app.listen(PORT, () => {
       console.log(`Auth service is running on port ${PORT}`);
     });
-  })
-  .catch((error) => {
-    console.error("Failed to connect to the database:", error);
-  });
 
-// check ci cd test 3 commit
+    const shutdown = async () => {
+      server.close(async () => {
+        await mongoose.connection.close();
+        process.exit(0);
+      });
+    };
+    process.on("SIGTERM", shutdown);
+    process.on("SIGINT", shutdown);
+  } catch (error) {
+    console.error("Failed to start Auth service:", error);
+    process.exit(1);
+  }
+};
 
+startServer();
