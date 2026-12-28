@@ -1,6 +1,7 @@
 import express, { NextFunction, Request, Response } from "express";
 import dotenv from "dotenv";
 import cors from "cors";
+import compression from "compression";
 import http from "http";
 import mongoose from "mongoose";
 import { initSocket } from "./realtime/socket.js";
@@ -35,6 +36,7 @@ app.use(
     credentials: true,
   }),
 );
+app.use(compression());
 app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 

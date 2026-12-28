@@ -2,6 +2,7 @@ import express from "express";
 import { v2 as cloudinary } from "cloudinary";
 import dotenv from "dotenv";
 import cors from "cors";
+import compression from "compression";
 import cloudinaryRouter from "./controller/cloudinary.js";
 import { startOnboardingConsumer } from "./consumer/onboarding.consumer.js";
 dotenv.config();
@@ -17,6 +18,7 @@ app.use(
     credentials: true,
   }),
 );
+app.use(compression());
 app.use(express.json({ limit: "25mb" }));
 app.use(express.urlencoded({ extended: true, limit: "25mb" }));
 

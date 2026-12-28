@@ -1,6 +1,7 @@
 import express, { NextFunction, Request, Response } from "express";
 import dotenv from "dotenv";
 import cors from "cors";
+import compression from "compression";
 import mongoose from "mongoose";
 import { connectDB } from "./config/db.js";
 import bookingRoute from "./route/bookingRoute.js";
@@ -21,6 +22,7 @@ app.use(
     credentials: true,
   }),
 );
+app.use(compression());
 app.use(
   express.json({
     limit: "1mb",

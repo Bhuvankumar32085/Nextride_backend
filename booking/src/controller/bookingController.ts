@@ -7,8 +7,9 @@ import { serviceApi } from "../utils/serviceRequest.js";
 import Booking from "../model/booking.model.js";
 import { sendError, sendSuccess } from "../utils/apiResponse.js";
 import { publishEvent } from "../config/rabbitmq.js";
-import crypto from "crypto";
+import crypto from "node:crypto";
 import { razorpay } from "../config/razorpay.js";
+import { bookingCache } from "../utils/memoryCache.js";
 
 interface InternalUserSummary {
   _id: string;
@@ -1146,6 +1147,7 @@ export const cancelRideByPartner = tryCatch(
     booking.cancleBookingReason = reason || "";
 
     await booking.save();
+    bookingCache.invalidate("admin:dashboard");
 
     try {
       await publishEvent("notify-user-by-partner", {
@@ -1299,6 +1301,8 @@ export const verifyDropOtpAndCompleteRide = tryCatch(
       return sendError(res, "Ride already completed", null, 409);
     }
 
+    bookingCache.invalidate("admin:dashboard");
+
     await publishEvent("notify-user-by-partner", {
       event: "NOTIFY_USER_RIDE_COMPLETED",
       payload: {
@@ -1363,6 +1367,7 @@ export const cancelRideByUser = tryCatch(
     booking.cancleBookingReason = reason.trim();
 
     await booking.save();
+    bookingCache.invalidate("admin:dashboard");
 
     try {
       await publishEvent("notify-partner", {
@@ -1420,6 +1425,11 @@ export const getAdminDashboard = tryCatch(
 
     if (req.user.role !== "admin") {
       return sendError(res, "You are not authorized", null, 403);
+    }
+
+    const cachedDashboard = bookingCache.get<Record<string, unknown>>("admin:dashboard");
+    if (cachedDashboard) {
+      return sendSuccess(res, "Revenue analytics fetched", cachedDashboard);
     }
 
     const today = new Date();
@@ -1676,7 +1686,7 @@ export const getAdminDashboard = tryCatch(
     // RESPONSE
     // =====================================================
 
-    return sendSuccess(res, "Revenue analytics fetched", {
+    const dashboardPayload = {
       summary: {
         totalRevenue,
         todayRevenue,
@@ -1697,6 +1707,10 @@ export const getAdminDashboard = tryCatch(
       topCancelledPartner,
 
       recentEarnings,
-    });
+    };
+
+    bookingCache.set("admin:dashboard", dashboardPayload, 60_000);
+
+    return sendSuccess(res, "Revenue analytics fetched", dashboardPayload);
   },
 );

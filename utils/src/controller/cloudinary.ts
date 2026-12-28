@@ -20,6 +20,92 @@ const verifyUtilsSecret = (secretHeader: unknown): boolean => {
   return timingSafeMatch(provided, expected);
 };
 
+const ALLOWED_UPLOAD_FOLDERS = new Set([
+  "nextride",
+  "nextride/documents",
+  "nextride/vehicles",
+]);
+
+const verifyBearerJwt = (authHeader: unknown): boolean => {
+  const secret = (process.env.JWT_SECRET || "").trim();
+  if (!secret || typeof authHeader !== "string" || !authHeader.startsWith("Bearer ")) {
+    return false;
+  }
+
+  const token = authHeader.slice(7).trim();
+  const parts = token.split(".");
+  if (parts.length !== 3) return false;
+
+  const [encodedHeader, encodedPayload, encodedSig] = parts;
+  if (!encodedHeader || !encodedPayload || !encodedSig) return false;
+  try {
+    const headerJson = JSON.parse(
+      Buffer.from(encodedHeader, "base64url").toString("utf8"),
+    );
+    if (headerJson?.alg !== "HS256") return false;
+
+    const expectedSig = crypto
+      .createHmac("sha256", secret)
+      .update(`${encodedHeader}.${encodedPayload}`)
+      .digest("base64url");
+
+    if (!timingSafeMatch(encodedSig, expectedSig)) return false;
+
+    const payloadJson = JSON.parse(
+      Buffer.from(encodedPayload, "base64url").toString("utf8"),
+    );
+    if (
+      typeof payloadJson?.exp === "number" &&
+      payloadJson.exp * 1000 <= Date.now()
+    ) {
+      return false;
+    }
+
+    return Boolean(payloadJson?.user?._id || payloadJson?._id || payloadJson?.sub);
+  } catch {
+    return false;
+  }
+};
+
+router.post("/signature", (req, res) => {
+  const isAuthorized =
+    verifyUtilsSecret(req.headers["x-service-secret"]) ||
+    verifyBearerJwt(req.headers.authorization);
+
+  if (!isAuthorized) {
+    return res.status(401).json({ message: "Unauthorized" });
+  }
+
+  const requestedFolder =
+    typeof req.body?.folder === "string" ? req.body.folder.trim() : "nextride";
+  const folder = ALLOWED_UPLOAD_FOLDERS.has(requestedFolder)
+    ? requestedFolder
+    : "nextride";
+
+  const cloudName = (process.env.CLOUDINARTY_CLOUD_NAME || "").trim();
+  const apiKey = (process.env.CLOUDINARTY_API_KEY || "").trim();
+  const apiSecret = (process.env.CLOUDINARTY_API_SECRET || "").trim();
+
+  if (!cloudName || !apiKey || !apiSecret) {
+    return res.status(500).json({ message: "Cloudinary credentials not configured" });
+  }
+
+  const timestamp = Math.round(Date.now() / 1000);
+  const signature = cloudinary.utils.api_sign_request(
+    { timestamp, folder },
+    apiSecret,
+  );
+
+  return res.status(200).json({
+    success: true,
+    signature,
+    timestamp,
+    folder,
+    cloudName,
+    apiKey,
+  });
+});
+
 router.post("/upload", async (req, res) => {
   try {
     if (!verifyUtilsSecret(req.headers["x-service-secret"])) {

@@ -8,6 +8,7 @@ import axios from "axios";
 import PartnerDocs from "../model/partnerDocs.model.js";
 import PartnerBank from "../model/partnerbanc.model.js";
 import jwt from "jsonwebtoken";
+import { rideCache } from "../utils/memoryCache.js";
 
 const ALLOWED_VEHICLE_TYPES = new Set([
   "car",
@@ -16,6 +17,30 @@ const ALLOWED_VEHICLE_TYPES = new Set([
   "truck",
   "auto",
 ]);
+
+interface DirectMediaAsset {
+  public_id: string;
+  url: string;
+}
+
+const parseDirectCloudinaryMedia = (value: unknown): DirectMediaAsset | null => {
+  if (!value || typeof value !== "object") return null;
+  const candidate = value as Record<string, unknown>;
+  const publicId =
+    typeof candidate.public_id === "string" ? candidate.public_id.trim() : "";
+  const url = typeof candidate.url === "string" ? candidate.url.trim() : "";
+
+  if (
+    !publicId ||
+    !publicId.startsWith("nextride/") ||
+    publicId.includes("..") ||
+    !url.startsWith("https://res.cloudinary.com/")
+  ) {
+    return null;
+  }
+
+  return { public_id: publicId, url };
+};
 
 export const addVehicleAndUpdate = tryCatch(
   async (req: AuthenticatedRequest, res) => {
@@ -79,6 +104,7 @@ export const addVehicleAndUpdate = tryCatch(
       existingVehicle.vehcleModel = vehcleModel;
 
       await existingVehicle.save();
+      rideCache.invalidatePrefix("vehicleType:");
 
       // if partner has rejected reason and updating vehicle details then remove the rejected reason  rabbitMQ
       try {
@@ -159,45 +185,57 @@ export const addDocuments = tryCatch(async (req: AuthenticatedRequest, res) => {
     return res.status(401).json({ message: "Unauthorized" });
   }
 
-  const files = req.files as {
-    [fieldname: string]: Express.Multer.File[];
-  };
+  const directAadhar = parseDirectCloudinaryMedia(req.body?.aadharCard);
+  const directRc = parseDirectCloudinaryMedia(req.body?.rc);
+  const directLicense = parseDirectCloudinaryMedia(req.body?.license);
+  const hasDirectMedia = Boolean(directAadhar && directRc && directLicense);
 
-  if (!files) {
-    return res.status(400).json({ message: "No files uploaded." });
-  }
+  const files = req.files as
+    | {
+        [fieldname: string]: Express.Multer.File[];
+      }
+    | undefined;
 
-  const aadharFile = files.aadharCard?.[0];
-  const rcFile = files.rc?.[0];
-  const licenseFile = files.license?.[0];
+  const aadharFile = files?.aadharCard?.[0];
+  const rcFile = files?.rc?.[0];
+  const licenseFile = files?.license?.[0];
 
-  if (!aadharFile || !rcFile || !licenseFile) {
+  if (!hasDirectMedia && (!aadharFile || !rcFile || !licenseFile)) {
     return res.status(400).json({
       message: "Please upload all required documents",
     });
   }
 
   try {
-    // 🔥 convert
-    const aadharBase64 = generateBase64Image(aadharFile);
-    const rcBase64 = generateBase64Image(rcFile);
-    const licenseBase64 = generateBase64Image(licenseFile);
+    let aadhar: DirectMediaAsset;
+    let rc: DirectMediaAsset;
+    let license: DirectMediaAsset;
 
-    // 🔥 upload once (no duplicate code)
-    const response = await axios.post(
-      `${process.env.CLOUDINARY_SERVICE_URL}/upload-multiple`,
-      {
-        files: [aadharBase64, rcBase64, licenseBase64],
-      },
-      {
-        headers: {
-          "x-service-secret": process.env.SERVICE_SECRET || "",
+    if (hasDirectMedia) {
+      aadhar = directAadhar!;
+      rc = directRc!;
+      license = directLicense!;
+    } else {
+      // Fallback: base64 upload via utils service for legacy multipart clients
+      const aadharBase64 = generateBase64Image(aadharFile!);
+      const rcBase64 = generateBase64Image(rcFile!);
+      const licenseBase64 = generateBase64Image(licenseFile!);
+
+      const response = await axios.post(
+        `${process.env.CLOUDINARY_SERVICE_URL}/upload-multiple`,
+        {
+          files: [aadharBase64, rcBase64, licenseBase64],
         },
-        timeout: 20000,
-      },
-    );
+        {
+          headers: {
+            "x-service-secret": process.env.SERVICE_SECRET || "",
+          },
+          timeout: 20000,
+        },
+      );
 
-    const [aadhar, rc, license] = response.data.data;
+      [aadhar, rc, license] = response.data.data;
+    }
 
     // 🔥 check existing
     const existingDocs = await PartnerDocs.findOne({
@@ -644,9 +682,13 @@ export const addAndUpdatePartnerPriceDetails = tryCatch(
     existingVehicle.pricePerKM = pricePerKmNum;
     existingVehicle.waitingCharge = waitingChargeNum;
 
-    let uploadedPhoto: any = null;
+    let uploadedPhoto: {
+      public_id?: string;
+      url?: string;
+      secure_url?: string;
+    } | null = parseDirectCloudinaryMedia(req.body?.vehiclePhoto);
 
-    if (vehiclePhoto) {
+    if (!uploadedPhoto && vehiclePhoto) {
       try {
         const vehicleBase64 = generateBase64Image(vehiclePhoto);
 
@@ -677,11 +719,12 @@ export const addAndUpdatePartnerPriceDetails = tryCatch(
 
     // only update image if upload happened
     if (uploadedPhoto) {
-      if (!uploadedPhoto.public_id) {
+      const resolvedUrl = uploadedPhoto.url || uploadedPhoto.secure_url;
+      if (!uploadedPhoto.public_id || !resolvedUrl) {
         console.log("Invalid upload response:", uploadedPhoto);
 
         return res.status(500).json({
-          message: "Cloudinary response missing public_id",
+          message: "Cloudinary response missing public_id or url",
           success: false,
           data: null,
         });
@@ -689,12 +732,12 @@ export const addAndUpdatePartnerPriceDetails = tryCatch(
 
       existingVehicle.vehiclePhoto = {
         public_id: uploadedPhoto.public_id,
-
-        url: uploadedPhoto.url || uploadedPhoto.secure_url,
+        url: resolvedUrl,
       };
     }
 
     await existingVehicle.save();
+    rideCache.invalidatePrefix("vehicleType:");
 
     // delete old image after successful save
     if (oldPublicId && uploadedPhoto) {
@@ -833,6 +876,7 @@ export const handleApproveConfirmationForFinalReview = tryCatch(
     // vehicle.reasonForRejection = "";
 
     await vehicle.save();
+    rideCache.invalidatePrefix("vehicleType:");
 
     try {
       await publishEvent("partner.rejected.reason.set", {
@@ -927,6 +971,7 @@ export const handleRejectConfirmationForFinalReview = tryCatch(
     vehicle.reasonForRejection = reason;
 
     await vehicle.save();
+    rideCache.invalidatePrefix("vehicleType:");
 
     try {
       await publishEvent("partner.onboarding", {
@@ -976,6 +1021,18 @@ export const findPartnerByVehicleType = tryCatch(async (req, res) => {
     });
   }
 
+  const cacheKey = `vehicleType:${vehicleType}`;
+  const cached = rideCache.get<{ ownerIds: string[]; vehicles: unknown[] }>(cacheKey);
+  if (cached) {
+    return res.status(200).json({
+      success: true,
+      message: "Vehicles fetched successfully",
+      totalVehicles: cached.vehicles.length,
+      ownerIds: cached.ownerIds,
+      data: cached.vehicles,
+    });
+  }
+
   const vehicles = await Vehicle.find({
     type: vehicleType,
     status: "approved",
@@ -987,6 +1044,7 @@ export const findPartnerByVehicleType = tryCatch(async (req, res) => {
     .lean();
 
   const ownerIds = vehicles.map((vehicle) => vehicle.owner.toString());
+  rideCache.set(cacheKey, { ownerIds, vehicles }, 20_000);
 
   return res.status(200).json({
     success: true,
