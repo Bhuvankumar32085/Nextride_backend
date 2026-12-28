@@ -1,4 +1,5 @@
 import express from "express";
+import mongoose from "mongoose";
 import {
   addBankDetails,
   addDocuments,
@@ -22,6 +23,14 @@ import {
 import upload from "../middlewares/muilter.js";
 
 const router = express.Router();
+
+router.get("/health", (_req, res) => {
+  res.status(200).json({
+    success: true,
+    service: "ride",
+    dbReady: mongoose.connection.readyState === 1,
+  });
+});
 
 router.post("/add-edit-vehicle", isAuth, addVehicleAndUpdate);
 router.get("/vehicle-details", isAuth, getVehicleDetails);

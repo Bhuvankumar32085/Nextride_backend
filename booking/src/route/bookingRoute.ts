@@ -1,4 +1,5 @@
 import express from "express";
+import mongoose from "mongoose";
 import {
   acceptBookingByPartner,
   cancelRideByPartner,
@@ -27,6 +28,14 @@ import {
 import { isAuth } from "../middlewares/isAuth.js";
 
 const router = express.Router();
+
+router.get("/health", (_req, res) => {
+  res.status(200).json({
+    success: true,
+    service: "booking",
+    dbReady: mongoose.connection.readyState === 1,
+  });
+});
 
 router.post("/create-booking", isAuth, createBooking);
 router.get("/bookings", isAuth, getBooking);

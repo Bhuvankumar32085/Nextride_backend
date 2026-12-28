@@ -1,4 +1,5 @@
 import express from "express";
+import mongoose from "mongoose";
 import {
   addmobileNumber,
   addFamilyEmail,
@@ -25,6 +26,14 @@ import { verifyInternalCommunication } from "../middlewares/verifyInternalCommun
 import { createRateLimiter } from "../middlewares/rateLimit.js";
 
 const router = express.Router();
+
+router.get("/health", (_req, res) => {
+  res.status(200).json({
+    success: true,
+    service: "auth",
+    dbReady: mongoose.connection.readyState === 1,
+  });
+});
 
 const authRateLimit = createRateLimiter(15 * 60 * 1000, 30);
 const searchRateLimit = createRateLimiter(60 * 1000, 60);
